@@ -167,6 +167,27 @@ pacing report every 900 frames.
 
 ## What has been checked
 
+### 0.5.0-quadra.6 (web pages over OpenGL, mouse events)
+
+Upstream Rosemary merged up to `a29874e7`, with QuadraHQ/rosemary-fork#7
+(`+[NSEvent mouseEventWithType:...]`) and microlift/rosemary#310 (a mouse move
+is sent through the application once). In a window drawn with OpenGL, web views
+and other native views above the game are now drawn over each flushed frame;
+before, they were composed and never shown. Pixels at least half opaque are
+drawn opaque and fainter ones are left out.
+
+* `cargo build --release --bin rosemary`, `cargo fmt --check` and
+  `cargo check -p machish --no-default-features` pass.
+* `cargo test --release -p appkit --lib` passes (602, 12 ignored) with
+  `outline::tests::a_view_based_outline_makes_a_row_view_holding_each_rows_cell`
+  skipped; it aborts the test binary.
+* The full test run, made after the merge and before the OpenGL change, had
+  failures in `foundation` (passed on a rerun), `iokit`, `metal` and the
+  duplicate-symbol check in `rosemary`.
+* Run in Roblox under OpenGL (NVIDIA RTX 3060 Ti, a `cargo build` binary with
+  the system's WebKitGTK): the server list page appeared, scrolled and took
+  clicks. Joining a game and the packaged build were not checked.
+
 ### 0.5.0-quadra.5 (web view bridge)
 
 Upstream Rosemary merged up to `c8f2cb41`. `ROSEMARY_WEBKIT_BRIDGE` lets
