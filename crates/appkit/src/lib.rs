@@ -17,6 +17,7 @@ mod animation;
 pub mod appearance;
 pub mod application;
 mod aqua;
+mod array_controller;
 pub mod backing;
 mod bezier;
 mod bindings;
@@ -30,6 +31,7 @@ pub mod cgfont;
 pub mod cgpaint;
 pub mod cgpath;
 pub mod classes;
+mod collection;
 pub mod color;
 mod controls;
 mod coreanimation;
@@ -44,6 +46,7 @@ mod displaylink;
 pub mod dock;
 pub mod event;
 mod font;
+mod globalmenu;
 pub mod hitheme;
 pub mod launch;
 pub mod launchservices;
@@ -54,8 +57,11 @@ mod view_controller;
 mod visual_effect;
 mod visual_format;
 pub use chrome::fonts;
+#[cfg(test)]
+mod fixture;
 pub mod geometry;
 pub mod graphics;
+mod html;
 mod icc;
 pub mod icon;
 pub mod image;
@@ -71,6 +77,7 @@ pub mod monitor;
 pub mod nib;
 pub mod nsevent;
 pub mod opengl;
+mod outline;
 pub mod panel;
 mod paragraph;
 pub mod pasteboard;
@@ -87,12 +94,14 @@ mod sheet;
 mod slider;
 mod split;
 mod status;
+mod switch;
 mod tab;
 mod table;
 pub mod text;
 pub mod textinput;
 mod transaction;
 mod transform;
+mod tree_controller;
 pub mod uchr;
 pub mod view;
 mod view_animation;
@@ -111,6 +120,10 @@ pub fn bootstrap() {
         view_controller::install();
         bindings::install();
         table_views::install();
+        tree_controller::install();
+        array_controller::install();
+        switch::install();
+        collection::install();
         visual_effect::install();
         alert::install();
         panel::install();
@@ -127,6 +140,7 @@ pub fn bootstrap() {
         image::install();
         image::bitmap::install();
         menu::install();
+        globalmenu::install();
         screen::install();
         displaylink::install();
         window::install();
@@ -147,12 +161,14 @@ pub fn bootstrap() {
         matrix::install();
         tab::install();
         table::install();
+        outline::install();
         view_animation::install();
         bezier::install();
         layer::install();
         coreanimation::install();
         transaction::install();
         text::install();
+        html::install();
         label::install();
         // Last of the controls (text fields and labels included): a cell
         // forwards what its control implements.
@@ -263,6 +279,7 @@ exports::exports! {
         "CGColorSpaceGetName" => graphics::CGColorSpaceGetName,
         "CGColorSpaceCopyName" => graphics::CGColorSpaceCopyName,
         "CGColorSpaceCopyPropertyList" => graphics::CGColorSpaceCopyPropertyList,
+        "CGDataProviderCreateWithCFData" => graphics::CGDataProviderCreateWithCFData,
         "CGDataProviderCreateWithData" => graphics::CGDataProviderCreateWithData,
         "CGDataProviderRelease" => graphics::CGDataProviderRelease,
         "CGImageCreate" => graphics::CGImageCreate,
@@ -511,8 +528,14 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     "NSMenuDidBeginTrackingNotification",
     "NSMenuDidEndTrackingNotification",
     "NSWorkspaceDidActivateApplicationNotification",
-    // Observed by Max; nothing hides the application here.
+    // Observed by Max and CrossOver; nothing hides the application or calls
+    // `-updateWindows` here.
     "NSApplicationWillUnhideNotification",
+    "NSApplicationDidUnhideNotification",
+    "NSApplicationWillHideNotification",
+    "NSApplicationDidHideNotification",
+    "NSApplicationWillUpdateNotification",
+    "NSApplicationDidUpdateNotification",
     // Keys and option names whose text is their own name.
     "NSApplicationLaunchUserNotificationKey",
     "NSAccessibilityException",
@@ -557,6 +580,11 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         workspace::LAUNCH_ARCHITECTURE,
     ),
     ("_NSDeviceIsScreen", "NSDeviceIsScreen"),
+    ("_NSWorkspaceRecycleOperation", "recycle"),
+    ("_NSImageHintInterpolation", "NSImageHintInterpolation"),
+    ("_NSCharacterEncodingDocumentOption", "CharacterEncoding"),
+    ("_NSDraggingImageComponentLabelKey", "label"),
+    ("_NSDraggingImageComponentIconKey", "icon"),
     ("_NSDragPboard", "Apple CFPasteboard drag"),
     ("_NSEventTrackingRunLoopMode", "NSEventTrackingRunLoopMode"),
     ("_NSPrintPanelAccessorySummaryItemNameKey", "name"),
@@ -589,6 +617,10 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_kUTTypeFolder", "public.folder"),
     ("_kUTTypeApplicationBundle", "com.apple.application-bundle"),
     ("_kLSItemDisplayName", "LSItemDisplayName"),
+    (
+        "_kLSSharedFileListSessionLoginItems",
+        launchservices::SESSION_LOGIN_ITEMS,
+    ),
     // Dragged files arrive as this type; the guest compares pasteboard types to it.
     ("_kUTTypeFileURL", "public.file-url"),
     // SDL's clipboard offers text under this type and maps MIME types through
@@ -966,6 +998,7 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "NSStopProgressFreestandingTemplate",
     ),
     ("_NSImageNameComputer", "NSComputer"),
+    ("_NSImageNameCaution", "NSCaution"),
     ("_NSImageNameMultipleDocuments", "NSMultipleDocuments"),
     ("_NSImageNameStatusAvailable", "NSStatusAvailable"),
     ("_NSImageNameStatusUnavailable", "NSStatusUnavailable"),

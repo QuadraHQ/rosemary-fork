@@ -640,35 +640,83 @@ pub mod cf {
         array as Id
     }
 
-    /// `CFArrayRef CFBundleCopyPreferredLocalizationsFromArray(CFArrayRef)`.
-    unsafe extern "C" fn CFBundleCopyPreferredLocalizationsFromArray(localizations: Id) -> Id {
+    /// The CFStrings of a CFArray as text, or `None` for null or a non-array.
+    fn strings_of(array: Id) -> Option<Vec<(CFTypeRef, String)>> {
         // SAFETY: a CFArray or null.
-        let Some(array) =
-            (unsafe { corefoundation::collections::array(localizations as CFTypeRef) })
-        else {
-            return std::ptr::null_mut();
-        };
-        let language = crate::locale::language();
-        let preferred = array.values.iter().copied().find(|value| {
-            // SAFETY: localization arrays contain CFStrings.
-            let bytes = unsafe { crate::string::bytes(*value as Id) };
-            std::str::from_utf8(&bytes).is_ok_and(|name| {
-                name.eq_ignore_ascii_case(&language)
-                    || name
-                        .split(['-', '_'])
-                        .next()
-                        .is_some_and(|base| base.eq_ignore_ascii_case(&language))
-            })
-        });
-        let values = preferred
-            .or_else(|| array.values.first().copied())
-            .into_iter()
-            .collect::<Vec<_>>();
+        let array = unsafe { corefoundation::collections::array(array as CFTypeRef) }?;
+        Some(
+            array
+                .values
+                .iter()
+                .map(|&value| {
+                    // SAFETY: localization arrays contain CFStrings.
+                    let bytes = unsafe { crate::string::bytes(value as Id) };
+                    (value, String::from_utf8_lossy(&bytes).into_owned())
+                })
+                .collect(),
+        )
+    }
+
+    /// The first of `available` that serves `preference`: the same tag, then the
+    /// preference with trailing subtags dropped, then the same language.
+    pub(super) fn match_localization(
+        available: &[(CFTypeRef, String)],
+        preference: &str,
+    ) -> Option<CFTypeRef> {
+        let normal = |s: &str| s.replace('_', "-").to_ascii_lowercase();
+        let preference = normal(preference);
+        let mut candidate = preference.as_str();
+        loop {
+            if let Some((value, _)) = available.iter().find(|(_, name)| normal(name) == candidate) {
+                return Some(*value);
+            }
+            match candidate.rsplit_once('-') {
+                Some((shorter, _)) => candidate = shorter,
+                None => break,
+            }
+        }
+        available
+            .iter()
+            .find(|(_, name)| normal(name).split('-').next() == Some(candidate))
+            .map(|(value, _)| *value)
+    }
+
+    fn new_value_array(values: &[CFTypeRef]) -> Id {
         corefoundation::collections::new_array(
-            &values,
+            values,
             corefoundation::callbacks::Policy::from_type_callbacks(),
             false,
         ) as Id
+    }
+
+    /// `CFArrayRef CFBundleCopyLocalizationsForPreferences(CFArrayRef locArray,
+    /// CFArrayRef prefArray)`.
+    ///
+    /// The best localization for the first preference that any serves; when none
+    /// does, the first localization, which stands in for the development region.
+    /// A null `prefArray` means the user's preferred languages.
+    unsafe extern "C" fn CFBundleCopyLocalizationsForPreferences(
+        localizations: Id,
+        preferences: Id,
+    ) -> Id {
+        let Some(available) = strings_of(localizations) else {
+            return std::ptr::null_mut();
+        };
+        let preferences = match strings_of(preferences) {
+            Some(list) => list.into_iter().map(|(_, name)| name).collect(),
+            None => crate::locale::preferred_tags(),
+        };
+        let best = preferences
+            .iter()
+            .find_map(|preference| match_localization(&available, preference))
+            .or_else(|| available.first().map(|(value, _)| *value));
+        new_value_array(&best.into_iter().collect::<Vec<_>>())
+    }
+
+    /// `CFArrayRef CFBundleCopyPreferredLocalizationsFromArray(CFArrayRef)`.
+    unsafe extern "C" fn CFBundleCopyPreferredLocalizationsFromArray(localizations: Id) -> Id {
+        // SAFETY: forwards a CFArray or null, with the user's preferences.
+        unsafe { CFBundleCopyLocalizationsForPreferences(localizations, std::ptr::null_mut()) }
     }
 
     /// `CFStringRef CFBundleGetIdentifier(CFBundleRef)`
@@ -699,6 +747,26 @@ pub mod cf {
         objc::arc::retain(object);
         made.push((key, object as usize));
         object
+    }
+
+    /// `CFDictionaryRef CFBundleCopyInfoDictionaryInDirectory(CFURLRef bundleURL)`
+    ///
+    /// The `Info.plist` of the bundle at `url`, read without making a bundle of
+    /// it. Null when the directory is not one.
+    unsafe extern "C" fn CFBundleCopyInfoDictionaryInDirectory(url: Id) -> Id {
+        // SAFETY: a `CFURL` or null.
+        let Some(guest) = (unsafe { corefoundation::url::as_url(url as CFTypeRef) })
+            .and_then(|url| url.file_path())
+        else {
+            return std::ptr::null_mut();
+        };
+        let Some(layout) = super::Layout::at(&super::opened(std::path::Path::new(&guest))) else {
+            return std::ptr::null_mut();
+        };
+        let object =
+            crate::objectify::object(&layout.info, "CFBundleCopyInfoDictionaryInDirectory");
+        // A `Copy`: the caller owns a reference.
+        objc::arc::retain(object)
     }
 
     unsafe extern "C" fn CFBundleGetInfoDictionary(bundle: Id) -> Id {
@@ -769,6 +837,22 @@ pub mod cf {
             unsafe { corefoundation::api::CFRelease(number) };
         }
         array as Id
+    }
+
+    /// `Boolean CFBundleIsArchitectureLoadable(cpu_type_t)`
+    ///
+    /// An arm64 Mac answers x86-64 by whether Rosetta is installed; this
+    /// runtime is what translates x86-64 code here, so it is loadable. An
+    /// x86-64 process loads only its own.
+    unsafe extern "C" fn CFBundleIsArchitectureLoadable(cpu: i32) -> u8 {
+        /// `CPU_TYPE_X86_64` and `CPU_TYPE_ARM64`, from `<mach/machine.h>`.
+        const X86_64: i32 = 0x0100_0007;
+        const ARM64: i32 = 0x0100_000c;
+        let loadable = match darwin::sysctl::guest_arch() {
+            darwin::sysctl::GuestArch::Arm64 => matches!(cpu, ARM64 | X86_64),
+            darwin::sysctl::GuestArch::X86_64 => cpu == X86_64,
+        };
+        loadable as u8
     }
 
     /// `CFArrayRef CFBundleCopyExecutableArchitecturesForURL(CFURLRef)`
@@ -1028,6 +1112,7 @@ pub mod cf {
             "CFBundleCopyPrivateFrameworksURL" => CFBundleCopyPrivateFrameworksURL,
             "CFBundleCopyBuiltInPlugInsURL" => CFBundleCopyBuiltInPlugInsURL,
             "CFBundleCopyBundleLocalizations" => CFBundleCopyBundleLocalizations,
+            "CFBundleCopyLocalizationsForPreferences" => CFBundleCopyLocalizationsForPreferences,
             "CFBundleCopyPreferredLocalizationsFromArray" => CFBundleCopyPreferredLocalizationsFromArray,
             "CFBundleGetIdentifier" => CFBundleGetIdentifier,
             "CFBundleGetInfoDictionary" => CFBundleGetInfoDictionary,
@@ -1036,7 +1121,9 @@ pub mod cf {
             "CFBundleGetPackageInfo" => CFBundleGetPackageInfo,
             "CFBundleCopyExecutableArchitectures" => CFBundleCopyExecutableArchitectures,
             "CFBundleCopyExecutableArchitecturesForURL" => CFBundleCopyExecutableArchitecturesForURL,
+            "CFBundleIsArchitectureLoadable" => CFBundleIsArchitectureLoadable,
             "CFBundleCreate" => CFBundleCreate,
+            "CFBundleCopyInfoDictionaryInDirectory" => CFBundleCopyInfoDictionaryInDirectory,
             "CFBundleCreateBundlesFromDirectory" => CFBundleCreateBundlesFromDirectory,
             "CFBundleLoadExecutable" => CFBundleLoadExecutable,
             "CFBundleGetFunctionPointerForName" => CFBundleGetFunctionPointerForName,
@@ -1881,6 +1968,8 @@ pub(crate) mod class {
         }))
     }
 
+    const SHARED_SUPPORT: &str = "SharedSupport";
+
     unsafe extern "C" fn private_frameworks_path(receiver: Id, _sel: Sel) -> Id {
         path(unsafe { layout_of(receiver) }.map(|b| b.frameworks.clone()))
     }
@@ -1890,6 +1979,24 @@ pub(crate) mod class {
     /// the wrong one and finds nothing.
     unsafe extern "C" fn built_in_plug_ins_path(receiver: Id, _sel: Sel) -> Id {
         path(unsafe { layout_of(receiver) }.map(|b| b.plugins.clone()))
+    }
+
+    unsafe extern "C" fn private_frameworks_url(receiver: Id, _sel: Sel) -> Id {
+        url(unsafe { layout_of(receiver) }.map(|b| b.frameworks.clone()))
+    }
+
+    unsafe extern "C" fn built_in_plug_ins_url(receiver: Id, _sel: Sel) -> Id {
+        url(unsafe { layout_of(receiver) }.map(|b| b.plugins.clone()))
+    }
+
+    /// `Contents/SharedSupport`, answered whether or not it exists, as
+    /// CFBundle answers.
+    unsafe extern "C" fn shared_support_path(receiver: Id, _sel: Sel) -> Id {
+        path(unsafe { layout_of(receiver) }.map(|b| b.contents.join(SHARED_SUPPORT)))
+    }
+
+    unsafe extern "C" fn shared_support_url(receiver: Id, _sel: Sel) -> Id {
+        url(unsafe { layout_of(receiver) }.map(|b| b.contents.join(SHARED_SUPPORT)))
     }
 
     unsafe extern "C" fn bundle_identifier(receiver: Id, _sel: Sel) -> Id {
@@ -1986,6 +2093,10 @@ pub(crate) mod class {
             "pathForAuxiliaryExecutable:" => path_for_auxiliary_executable, c"@24@0:8@16";
             "privateFrameworksPath" => private_frameworks_path, c"@16@0:8";
             "builtInPlugInsPath" => built_in_plug_ins_path, c"@16@0:8";
+            "privateFrameworksURL" => private_frameworks_url, c"@16@0:8";
+            "builtInPlugInsURL" => built_in_plug_ins_url, c"@16@0:8";
+            "sharedSupportPath" => shared_support_path, c"@16@0:8";
+            "sharedSupportURL" => shared_support_url, c"@16@0:8";
             "bundleIdentifier" => bundle_identifier, c"@16@0:8";
             "objectForInfoDictionaryKey:" => object_for_info_key, c"@24@0:8@16";
             "pathForResource:ofType:" => path_for_resource, c"@32@0:8@16@24";
@@ -2011,5 +2122,34 @@ pub(crate) mod class {
             "bundleWithIdentifier:" => bundle_with_identifier, c"@24@0:8@16";
             "bundleWithURL:" => bundle_with_url, c"@24@0:8@16"
         });
+    }
+}
+
+#[cfg(test)]
+mod localization_match_tests {
+    use super::cf::match_localization;
+
+    fn names(list: &[&str]) -> Vec<(corefoundation::base::CFTypeRef, String)> {
+        list.iter()
+            .enumerate()
+            .map(|(i, n)| ((i + 1) as corefoundation::base::CFTypeRef, n.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn matches_region_preference_to_language_localization() {
+        let available = names(&["fr", "en"]);
+        assert_eq!(match_localization(&available, "en-US"), Some(2 as _));
+    }
+
+    #[test]
+    fn matches_language_preference_to_regional_localization() {
+        let available = names(&["pt_BR", "de"]);
+        assert_eq!(match_localization(&available, "pt"), Some(1 as _));
+    }
+
+    #[test]
+    fn rejects_unserved_preference() {
+        assert_eq!(match_localization(&names(&["fr"]), "ja"), None);
     }
 }
