@@ -167,6 +167,28 @@ pacing report every 900 frames.
 
 ## What has been checked
 
+### 0.5.0-quadra.7 (frame overhead, zero-geometry globals)
+
+Upstream Rosemary merged up to `0c44c98d`; a global `dlsym` still ends with the
+program's own dylibs. `NSZeroRect`, `CGPointZero` and the other zero geometry
+globals are allocated once, so `dlsym` and an import agree on their address,
+and `_NSURLTypeIdentifierKey` is published once. Per frame: `host_statistics64`
+reuses a `/proc/meminfo` reading up to 100 ms old, `__ulock_wake` skips the
+futex call when nobody waits, `__ulock_wait` spins briefly first
+(`ROSEMARY_ULOCK_SPINS`), window-system events and view redraws run at most once
+a millisecond, and timer slack is 1 ns.
+
+* `cargo build --release --bin rosemary` passes; `cargo test --release` passes
+  for `rosemary --lib` (397, including the dyld and duplicate-symbol tests that
+  fail upstream; `shims::openat::tests::the_openat_wrapper_resolves_against_the_directory_it_was_given`
+  failed once and passed on the rerun), `darwin`, `starnix`, `foundation` and
+  `appkit`. Clippy stops on upstream's own lints under the current nightly.
+* Run in Roblox under Metal (Ryzen 7 5800X, RTX 3060 Ti, niri, a `cargo build`
+  binary), on a baseplate with `ROSEMARY_METAL_STATS=1`: about 1880 rendered
+  frames a second for 0.5.0-quadra.6 at `ROSEMARY_SCREEN_REFRESH_RATE=2000`,
+  about 2570 for this build at `10000`, and half the CPU load at an equal frame
+  rate. OpenGL, VR, Studio and the packaged build were not checked.
+
 ### 0.5.0-quadra.6 (web pages over OpenGL, mouse events)
 
 Upstream Rosemary merged up to `a29874e7`, with QuadraHQ/rosemary-fork#7
