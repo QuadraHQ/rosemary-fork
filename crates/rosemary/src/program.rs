@@ -631,8 +631,7 @@ pub(crate) struct HostProviders {
     /// OpenGL, on the GL library SDL made the context against rather than on
     /// whichever one the host loader has. See [`crate::gl`].
     opengl: machish::resolve::LazyDylib,
-    /// OpenAL, on this host's own implementation of the specification. See
-    /// [`crate::openal`].
+    /// OpenAL, as MojoAL over SDL3. See [`crate::openal`].
     openal: machish::resolve::LazyDylib,
     eager: machish::resolve::SyntheticDylib,
     native: NativeDylibProvider,
@@ -662,9 +661,10 @@ pub(crate) fn announce_strict() {
 impl HostProviders {
     pub(crate) fn new() -> Self {
         let mut native = NativeDylibProvider::system();
-        // Symbols whose Darwin and host ABIs differ must not become an address by
-        // accident. Empty on macOS; see `darwin::divergent`.
-        darwin::divergent::deny_in(&mut native);
+        // Symbols whose Darwin and host ABIs differ, or that would be handed
+        // one of `darwin`'s own structures, must not become an address by
+        // accident. See `darwin::deny_host_fallback`.
+        darwin::deny_host_fallback(&mut native);
         crate::objc::host::deny_foreign_classes(&mut native);
         crate::frameworks::deny_host_frameworks(&mut native);
         crate::gl::deny_host_gl(&mut native);
@@ -802,6 +802,8 @@ pub fn lifter_config_base() -> LifterConfig {
         // call, so its `RET` is a `ret` the return-address stack predicts. See
         // [`crate::jit::host_call_frames`].
         host_call_frames: crate::jit::host_call_frames(),
+        // Or keep the pairing beside the guest's stack. See [`crate::jit::side_stack`].
+        side_stack: crate::jit::side_stack(),
         // Or give each entry a function of its own. See [`crate::jit::direct_entries`].
         direct_entries: crate::jit::direct_entries(),
         optimizations: Optimizations::all(),
