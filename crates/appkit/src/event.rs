@@ -15,15 +15,18 @@ pub fn pump(app: Id) {
     // a thread that is not drawing, and reaching here is what says this one has
     // finished with it. See `opengl::release_for_other_threads`.
     crate::opengl::release_for_other_threads();
-    gamecontroller::pump();
-    debug_resize();
-    debug_key();
-    crate::script::run();
-    trace_views();
-    while let Some(event) = sdl3::video::poll() {
-        deliver(event);
+    let window_system_due = window_system_due();
+    if window_system_due {
+        gamecontroller::pump();
+        debug_resize();
+        debug_key();
+        crate::script::run();
+        trace_views();
+        while let Some(event) = sdl3::video::poll() {
+            deliver(event);
+        }
+        sdl3::pointer::service();
     }
-    sdl3::pointer::service();
     service_presentation();
     // General pump hooks may run guest code and are not modal-safe.
     let hooks = PUMP_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -31,7 +34,37 @@ pub fn pump(app: Id) {
         hook();
     }
     crate::application::check_last_window_closed();
-    crate::backing::pump();
+    if window_system_due {
+        crate::backing::pump();
+    }
+}
+
+/// The shortest time between two reads of the window system's events and
+/// two redraws of the views this crate draws.
+///
+/// A game that is not held to the display can come round its loop several
+/// thousand times a second, and each time polling input, every gamepad and
+/// every window, and walking every view tree, is a share of a frame spent
+/// on work whose result changes far less often than that. Below a thousand
+/// turns a second this never skips anything.
+const WINDOW_SYSTEM_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// Whether this turn reads events and redraws views; see
+/// [`WINDOW_SYSTEM_INTERVAL`].
+fn window_system_due() -> bool {
+    thread_local! {
+        static LAST: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    }
+    let now = std::time::Instant::now();
+    LAST.with(|last| {
+        let due = last
+            .get()
+            .is_none_or(|at| now.duration_since(at) >= WINDOW_SYSTEM_INTERVAL);
+        if due {
+            last.set(Some(now));
+        }
+        due
+    })
 }
 
 /// Service SDL surface work and publication on the video thread. Both the
