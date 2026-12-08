@@ -5,6 +5,67 @@ use sdl3::keycodes::{keymod, scancode};
 use crate::nsevent::{self, Fields, kind};
 use crate::window;
 
+/// Key events held back for the program's next frame, and whether it has had
+/// one since: it drains its queue and then runs the frame.
+static HELD_KEYS: std::sync::Mutex<Vec<sdl3::video::Event>> = std::sync::Mutex::new(Vec::new());
+static FRAME_SINCE_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The program may now run a frame with what it has been given.
+pub(crate) fn frame_may_run() {
+    FRAME_SINCE_HOLD.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A program reads key state once a frame, so a press and release delivered
+/// together never counts. A host that stalls - a busy input method, a long
+/// present - hands both over at once; the release waits for the next frame.
+fn hold_same_batch_release(
+    event: sdl3::video::Event,
+    pressed: &mut Vec<(u32, u32)>,
+) -> Option<sdl3::video::Event> {
+    let sdl3::video::Event::Key {
+        window,
+        scancode,
+        down,
+        repeat,
+        ..
+    } = event
+    else {
+        return Some(event);
+    };
+    let mut held = HELD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    // Later events of a key already held keep their order behind it.
+    let key_held = held
+        .iter()
+        .any(|e| matches!(e, sdl3::video::Event::Key { window: w, scancode: s, .. } if (*w, *s) == (window, scancode)));
+    if key_held || (!down && pressed.contains(&(window, scancode))) {
+        if tracing() && !key_held {
+            eprintln!(
+                "rosemary: input: key {scancode} released in the batch that pressed it; held for a frame"
+            );
+        }
+        held.push(event);
+        FRAME_SINCE_HOLD.store(false, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    }
+    if down && !repeat {
+        pressed.push((window, scancode));
+    }
+    Some(event)
+}
+
+/// Deliver what [`hold_same_batch_release`] kept, once a frame has run.
+fn release_held_keys() -> bool {
+    if !FRAME_SINCE_HOLD.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let held = std::mem::take(&mut *HELD_KEYS.lock().unwrap_or_else(|e| e.into_inner()));
+    let any = !held.is_empty();
+    for event in held {
+        deliver(event);
+    }
+    any
+}
+
 /// Drain SDL's queue once, delivering what this tree can deliver.
 ///
 /// `app` is the application, which is the object a window notification is posted
@@ -16,14 +77,20 @@ pub fn pump(app: Id) {
     // finished with it. See `opengl::release_for_other_threads`.
     crate::opengl::release_for_other_threads();
     let window_system_due = window_system_due();
+    let mut delivered = false;
     if window_system_due {
         gamecontroller::pump();
         debug_resize();
         debug_key();
         crate::script::run();
         trace_views();
+        delivered = release_held_keys();
+        let mut pressed = Vec::new();
         while let Some(event) = sdl3::video::poll() {
-            deliver(event);
+            delivered = true;
+            if let Some(event) = hold_same_batch_release(event, &mut pressed) {
+                deliver(event);
+            }
         }
         sdl3::pointer::service();
     }
@@ -35,7 +102,7 @@ pub fn pump(app: Id) {
     }
     crate::application::check_last_window_closed();
     if window_system_due {
-        crate::backing::pump();
+        crate::backing::pump_if_due(delivered);
     }
 }
 
@@ -352,6 +419,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
         // title bar's close button is on a Mac: `-performClose:`, so the
         // delegate may refuse and `-close` does the rest.
         Event::WindowClosed { window } => {
+            crate::button::forget_delivered();
             crate::screen::release_relative_pointer(window);
             LOGICAL_MOUSE_CAPTURE.with_borrow_mut(|captures| {
                 captures.remove(&window);
@@ -485,12 +553,14 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             // Control may be let go where this pump never hears of it.
             if !gained {
                 leave_edit_chord(0);
+                crate::button::forget_delivered();
                 LOGICAL_MOUSE_CAPTURE.with_borrow_mut(|captures| {
                     captures.remove(&window);
                 });
             }
             let object = object_for(window);
             if !gained {
+                PRESSED_BUTTONS.store(0, std::sync::atomic::Ordering::Relaxed);
                 crate::screen::forget_recentring();
                 crate::screen::release_relative_pointer(window);
             }
@@ -520,6 +590,9 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                         }
                     }
                 }
+                // A menu opened from this window's chrome took the keyboard,
+                // which a Mac's menu bar does without the window resigning.
+                false if crate::decor::menu_open_over(object) => {}
                 false => {
                     resign_key(key);
                     // The main window stays main while focus is on another
@@ -572,7 +645,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                     (false, false) => kind::KEY_UP,
                 },
                 modifiers: crate::keymap::modifiers(modifiers) | crate::keymap::key_flags(scancode),
-                key_code: crate::keymap::virtual_key(scancode),
+                key_code: crate::keymap::key_code(scancode, key, modifiers),
                 characters: objc::arc::autorelease(foundation::string::from_str(&text)),
                 repeat,
                 window,
@@ -648,6 +721,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             let (x, y) = if crate::screen::end_recentring_if_idle((x, y)) {
                 pointer_position()
             } else if crate::screen::recentring() {
+                crate::screen::hold_recentred_cursor(id);
                 let (px, py) = pointer_position();
                 warp_pointer(px + dx, py + dy);
                 (px + dx, py + dy)
@@ -673,6 +747,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             if crate::window::drag_moved() {
                 return;
             }
+            let buttons = crate::button::with_delivered(buttons);
             let held = crate::button::held(buttons);
             // A disassociated pointer reports the deltas and none of the
             // movement: the location a guest reads back is where the cursor was
@@ -727,6 +802,14 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             x,
             y,
         } => {
+            // Before anything can consume the release, so the cursor is freed
+            // with the drag; the release then lands where the guest's pointer
+            // is, not at SDL's relative-mode position.
+            let buttons = note_button(button, down);
+            let (x, y) = match !down && crate::screen::end_recentring_on_release((x, y), buttons) {
+                true => pointer_position(),
+                false => (x, y),
+            };
             // The point the guest sees: a disassociated pointer's click lands
             // where its cursor froze, not where SDL's integrated position is.
             let (cx, cy) = track_pointer(id, x, y);
@@ -734,10 +817,12 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 // A release consumed by chrome must still end any previous
                 // guest capture; otherwise later motion could leak past the edge.
                 if !down {
+                    crate::button::note_delivered(button, false);
                     capture_mouse_button(id, button, false, false);
                 }
                 return;
             }
+            crate::button::note_delivered(button, down);
             let kind = crate::button::event_kind(button, down);
             // The release ends a window drag. The event is still delivered: a
             // guest that started the drag from its own `-mouseDown:` is holding
@@ -1042,6 +1127,20 @@ fn mouse_inside_logical_window(id: u32, x: f32, y: f32) -> bool {
     !object.is_null() && window::accepts_surface_point(object, x, y)
 }
 
+/// The SDL button mask as of the button event being handled. SDL's own state
+/// already includes events still queued behind it.
+static PRESSED_BUTTONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Record a press or release, returning the buttons held after it.
+fn note_button(button: u8, down: bool) -> u32 {
+    let mask = sdl3::mouse::mask(button);
+    let order = std::sync::atomic::Ordering::Relaxed;
+    match down {
+        true => PRESSED_BUTTONS.fetch_or(mask, order) | mask,
+        false => PRESSED_BUTTONS.fetch_and(!mask, order) & !mask,
+    }
+}
+
 fn capture_mouse_button(id: u32, button: u8, down: bool, inside: bool) -> bool {
     LOGICAL_MOUSE_CAPTURE.with_borrow_mut(|captures| {
         let held = captures.entry(id).or_default();
@@ -1079,6 +1178,12 @@ fn location(window: Id, x: f32, y: f32) -> NSPoint {
     {
         return point;
     }
+    crate::geometry::point_in_window(x as f64, y as f64, base_height(window))
+}
+
+/// The height of a window's base coordinate system: its content and the
+/// titlebar this runtime draws above it.
+pub(crate) fn base_height(window: Id) -> f64 {
     let content = window::content_view_of(window);
     let height = match content.is_null() {
         true => 0.0,
@@ -1091,8 +1196,7 @@ fn location(window: Id, x: f32, y: f32) -> NSPoint {
             f(content, objc::sel::get("bounds")).size.height
         },
     };
-    let height = height + window::content_inset(window);
-    crate::geometry::point_in_window(x as f64, y as f64, height)
+    height + window::content_inset(window)
 }
 
 /// Queue one mouse event for its window, which `-[NSApplication sendEvent:]`
@@ -2596,5 +2700,38 @@ mod modal_presentation_tests {
             0,
             "modal presentation must not invoke arbitrary guest pump hooks"
         );
+    }
+}
+
+#[cfg(test)]
+mod held_key_tests {
+    use super::*;
+    use sdl3::video::Event;
+
+    fn key(scancode: u32, down: bool) -> Event {
+        Event::Key {
+            window: 1,
+            scancode,
+            key: 0,
+            modifiers: 0,
+            down,
+            repeat: false,
+        }
+    }
+
+    #[test]
+    fn a_release_in_its_press_batch_waits_for_a_frame() {
+        let mut pressed = Vec::new();
+        assert!(hold_same_batch_release(key(7, true), &mut pressed).is_some());
+        assert!(hold_same_batch_release(key(7, false), &mut pressed).is_none());
+        // A second tap of the held key stays behind the first release.
+        assert!(hold_same_batch_release(key(7, true), &mut pressed).is_none());
+        // Another key is untouched.
+        assert!(hold_same_batch_release(key(4, true), &mut pressed).is_some());
+        assert_eq!(HELD_KEYS.lock().unwrap().len(), 2);
+        assert!(!FRAME_SINCE_HOLD.load(std::sync::atomic::Ordering::Relaxed));
+        HELD_KEYS.lock().unwrap().clear();
+        // A release in a later batch than its press goes straight through.
+        assert!(hold_same_batch_release(key(4, false), &mut Vec::new()).is_some());
     }
 }

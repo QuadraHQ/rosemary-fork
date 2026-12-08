@@ -4,7 +4,27 @@ pub mod signal;
 
 /// No call reaches this process's memory through the kernel more directly
 /// than a pipe does.
+pub mod affinity {
+    // This host does not say which cores are which.
+    #[derive(Clone, Copy)]
+    pub enum Unrestricted {}
+
+    impl Unrestricted {
+        pub fn apply(self) {
+            match self {}
+        }
+    }
+
+    pub fn prefer_performance(_on: bool) {}
+
+    pub fn unrestricted() -> Option<Unrestricted> {
+        None
+    }
+}
+
 pub mod memory {
+    pub fn forbid_huge_pages(_address: usize, _len: usize) {}
+
     pub use crate::memory::piped::{read, write};
 
     /// Removed in FreeBSD 11, which always overcommits anonymous memory.
@@ -586,6 +606,10 @@ pub fn xattr_is_missing(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::ENOATTR)
 }
 
+pub fn enter_total_store_order() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,8 +650,4 @@ mod tests {
         }
         assert!(after > before, "{before} then {after}");
     }
-}
-
-pub fn enter_total_store_order() -> bool {
-    false
 }

@@ -230,7 +230,7 @@ impl Rect {
 
     /// `self` less every rectangle in `cuts`, as rectangles that do not
     /// overlap.
-    fn subtract(&self, cuts: &[Rect]) -> Vec<Rect> {
+    pub(crate) fn subtract(&self, cuts: &[Rect]) -> Vec<Rect> {
         let mut pieces = vec![*self];
         for cut in cuts {
             let mut next = Vec::with_capacity(pieces.len() + 4);
@@ -2112,6 +2112,88 @@ fn send(receiver: Id, name: &str) {
 }
 
 /// Draw everything marked for display and present every window that changed.
+/// [`pump`], from the run loop's turn: at once when the turn delivered input
+/// or anything is waiting to be drawn, composed or presented, and otherwise at
+/// most once per refresh of the fastest display a window is on.
+///
+/// A turn is not a frame. Every source the main run loop handles - each block
+/// a game queues on the main queue - ends one, and a game queues several a
+/// frame; recomposing every window and re-laying its chrome on each of them
+/// was a measurable share of the main thread. Nothing here is skipped for
+/// good: whatever changed without asking to be drawn is found by the next
+/// pump, within one refresh, exactly as it would have been on the next turn.
+pub(crate) fn pump_if_due(delivered_input: bool) {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    // Pending work is asked only when the cheaper answers say no.
+    let due = pump_due(
+        delivered_input,
+        pending_work,
+        refresh_interval(),
+        last.map(|at| at.elapsed()),
+    );
+    if !due {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    drop(last);
+    pump();
+}
+
+/// Whether a turn pumps: it delivered input, something is waiting, no display
+/// has been measured so there is no frame to keep to, or a refresh has passed
+/// since the last pump (`since`, `None` before the first).
+fn pump_due(
+    delivered_input: bool,
+    pending: impl FnOnce() -> bool,
+    interval: Option<std::time::Duration>,
+    since: Option<std::time::Duration>,
+) -> bool {
+    delivered_input
+        || match (interval, since) {
+            (None, _) | (_, None) => true,
+            (Some(interval), Some(since)) => since >= interval,
+        }
+        || pending()
+}
+
+/// One refresh of the fastest display any window is on, as SDL measured it.
+fn refresh_interval() -> Option<std::time::Duration> {
+    crate::window::sdl_windows()
+        .into_iter()
+        .filter_map(sdl3::video::cached_window_refresh_rate)
+        .max_by(f32::total_cmp)
+        .map(|rate| std::time::Duration::from_secs_f64(1.0 / f64::from(rate)))
+}
+
+/// Whether a pump now has something to do that is already known: a view to
+/// draw, damage to compose, a store to present - including one whose present
+/// was deferred - or a window the GPU path asked to have recomposed.
+fn pending_work() -> bool {
+    !NEEDS_DISPLAY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
+        || !NEEDS_DISPLAY_RECTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        || !GPU_ADMISSION_DAMAGE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        || WINDOWS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|windows| windows.values().any(|state| !state.damage.is_empty()))
+        || STORES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|stores| stores.values().any(|store| store.dirty))
+}
+
 pub fn pump() {
     for window in std::mem::take(
         &mut *GPU_ADMISSION_DAMAGE
@@ -4222,7 +4304,7 @@ fn present_dirty_stores() -> Vec<sdl3::Window> {
                     };
                 }
             }
-            if transparent && rows > 0 && columns > 0 {
+            if transparent && !crate::window::shows_guest_alpha(window) && rows > 0 && columns > 0 {
                 // SAFETY: SDL reported `pitch` bytes per row for `height` rows.
                 let pixels = unsafe {
                     std::slice::from_raw_parts_mut(surface.pixels, surface.pitch as usize * rows)
@@ -4891,6 +4973,18 @@ unsafe extern "C" fn context_with_port(
     objc::arc::autorelease(context)
 }
 
+/// `+graphicsContextWithBitmapImageRep:`: nil for a rep Quartz cannot draw
+/// into, as Apple answers.
+unsafe extern "C" fn context_with_bitmap_rep(class: Id, sel: Sel, rep: Id) -> Id {
+    let Some(port) = crate::image::bitmap::drawing_context(rep) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: a live context; the wrapper takes its own reference.
+    let context = unsafe { context_with_port(class, sel, port, 0) };
+    unsafe { crate::cgcontext::CGContextRelease(port) };
+    context
+}
+
 unsafe extern "C" fn context_dealloc(receiver: Id, _sel: Sel) {
     let port = {
         let mut table = WRAPPED.lock().unwrap_or_else(|e| e.into_inner());
@@ -4911,6 +5005,27 @@ unsafe extern "C" fn context_is_flipped(receiver: Id, _sel: Sel) -> u8 {
         return u8::from(flipped);
     }
     current_focus().is_some_and(|focus| focus.flipped) as u8
+}
+
+/// `NSSetFocusRingStyle`: drawing in the current context makes a focus ring
+/// until its graphics state is restored.
+///
+/// FIXME (ACCURACY): only drawing through Quartz makes the ring; AppKit's own
+/// fills of a focused view's backing ignore it.
+#[allow(non_snake_case)]
+pub extern "C" fn NSSetFocusRingStyle(placement: usize) {
+    let Some(placement) = crate::focus_ring::Placement::from_raw(placement) else {
+        eprintln!("rosemary: appkit: NSSetFocusRingStyle: no placement {placement}");
+        return;
+    };
+    let context = current_graphics_context();
+    let port = match wrapped(context) {
+        Some((port, _)) => port as *const c_void,
+        None => crate::cgcontext::focus_context(),
+    };
+    if let Some(state) = crate::quartz::state_of(port) {
+        state.current.focus_ring = Some(placement);
+    }
 }
 
 unsafe extern "C" fn cg_context(receiver: Id, _sel: Sel) -> *const c_void {
@@ -4969,6 +5084,7 @@ pub(crate) fn install() {
         "setCurrentContext:" => set_current_context, c"v24@0:8@16";
         "graphicsContextWithGraphicsPort:flipped:" => context_with_port, c"@28@0:8^v16c24";
         "graphicsContextWithCGContext:flipped:" => context_with_port, c"@28@0:8^v16c24";
+        "graphicsContextWithBitmapImageRep:" => context_with_bitmap_rep, c"@24@0:8@16";
     });
     methods!(context, {
         "dealloc" => context_dealloc, c"v16@0:8";
@@ -5003,6 +5119,24 @@ pub(crate) fn install() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_turn_pumps_on_input_on_pending_work_or_once_a_refresh() {
+        use std::time::Duration;
+        let refresh = Some(Duration::from_micros(6_944));
+        let soon = Some(Duration::from_millis(3));
+        let later = Some(Duration::from_millis(7));
+        // Within a refresh of the last pump, with nothing to do: skipped.
+        assert!(!super::pump_due(false, || false, refresh, soon));
+        // Input, or anything waiting to be drawn, is never held back.
+        assert!(super::pump_due(true, || false, refresh, soon));
+        assert!(super::pump_due(false, || true, refresh, soon));
+        // A refresh later, it pumps whatever the state.
+        assert!(super::pump_due(false, || false, refresh, later));
+        // With no display measured, or before the first pump, every turn does.
+        assert!(super::pump_due(false, || false, None, soon));
+        assert!(super::pump_due(false, || false, refresh, None));
+    }
+
     use super::*;
 
     #[test]

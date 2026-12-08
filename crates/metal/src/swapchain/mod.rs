@@ -241,6 +241,8 @@ struct Swapchain {
     /// Where layers accumulate when the window has more than one. `None`
     /// while a single layer covers the window, which needs no accumulator.
     composite: Option<Arc<CompositeImage>>,
+    // One window-sized transfer scratch image per encoding and channel order.
+    display_blit_images: Vec<Arc<BackingImageLease>>,
     /// The latest full-window opaque drawable, retained until a later direct
     /// frame replaces it or a second layer needs it as a GPU snapshot.
     direct: Option<DirectLayer>,
@@ -432,6 +434,19 @@ struct PreparedPresent {
     acquired: vk::Semaphore,
     done: vk::Fence,
     composite: Option<vk::Image>,
+    transfers: PresentTransfers,
+}
+
+/// What `finish_present` copies, fixed before acquisition so every scratch
+/// image it needs exists by then: a failure after acquisition retires the
+/// swapchain.
+struct PresentTransfers {
+    /// The layer into the accumulator, one entry per visible region.
+    layer: Vec<TransferRects>,
+    /// The logical window inside the swapchain image.
+    logical: Option<[vk::Offset3D; 2]>,
+    /// A direct layer straight into the swapchain image.
+    direct: Option<TransferRects>,
 }
 
 #[derive(Clone)]
@@ -1434,9 +1449,7 @@ fn present_impl(
                         if swapchain.corners.is_none() {
                             appkit::decor::presented_opaque(window as sdl3::Window);
                         }
-                        let rate = sdl3::video::cached_window_refresh_rate(window as sdl3::Window)
-                            .unwrap_or(60.0)
-                            .max(30.0);
+                        let rate = window_refresh_rate(window as sdl3::Window);
                         swapchain.compositor_batch_delay =
                             compositor_batch_delay(swapchain.present_mode, rate);
                         registered = true;
@@ -1676,9 +1689,7 @@ fn present_impl(
     if uses_layer_compositor(swapchain.present_mode) {
         // The main event pump refreshes this snapshot when the display or its
         // mode changes. Never call main-thread-only SDL APIs from Metal.
-        let rate = sdl3::video::cached_window_refresh_rate(frame.window)
-            .unwrap_or(60.0)
-            .max(30.0);
+        let rate = window_refresh_rate(frame.window);
         swapchain.compositor_batch_delay = compositor_batch_delay(swapchain.present_mode, rate);
         #[cfg(not(test))]
         ensure_layer_compositor_worker(window, &window_swapchain);
@@ -2104,7 +2115,7 @@ fn native_scene_source(
 /// Upload native AppKit pixels exclusively on the window's worker, then copy
 /// to the same fence-retained scene snapshot used for Metal drawables. AppKit
 /// publishes immutable bytes but never blocks on a Vulkan queue.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 static TEST_BLOCK_LINEAR_DMA_FALLBACK: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 static TEST_NATIVE_RETRYABLE_FAILURES: std::sync::atomic::AtomicUsize =
@@ -2418,7 +2429,7 @@ impl StagedNativeIdentity {
 
 // Existing direct staging users need only completion. The compositor worker
 // additionally needs the identity of the *effective* bytes after CPU fallback.
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 fn stage_native_scene_source(
     state: &mut Swapchain,
     layer: &ScenePlacement,
@@ -3478,7 +3489,6 @@ fn committed_native_gpu_revisions(
 
 fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
     let mut prepare_failures = 0u32;
-    let mut acquire_timeouts = 0u32;
     // Do not request a CPU redraw for an identical rejected producer frame on
     // every unrelated CA transaction. New native revisions can request again.
     let mut refused_revisions = std::collections::HashMap::<usize, (u64, u64)>::new();
@@ -4042,26 +4052,22 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
             .take();
         #[cfg(not(test))]
         let injected: Option<vk::Result> = None;
-        // Every mode waits for its image. Polling MAILBOX with a backoff let
-        // the retry miss the image's release, so frames were superseded
-        // before they reached WSI.
-        let wait = acquire_timeouts == 0;
+        // Every mode waits for its image. Polling with a backoff let the
+        // retry miss the image's release, so frames were superseded before
+        // they reached WSI, or waited out the backoff after it came back.
+        let wait = acquire_wait(window_refresh_rate(window as sdl3::Window));
+        let asked = Instant::now();
         let acquired = match injected {
             Some(error) => CompositorAcquire::Terminal(error),
             None => {
                 crate::stats::count(crate::stats::Counter::PresentAcquireCalls);
-                let start = wait.then(crate::stats::timer).flatten();
+                let start = crate::stats::timer();
                 let acquired =
                     crate::stats::timed(crate::stats::Counter::PresentAcquireMicros, || {
                         acquire_compositor_image(gpu, &prepared.request, wait)
                     });
-                if wait {
-                    crate::stats::count(crate::stats::Counter::PresentAcquireWaitCalls);
-                    crate::stats::finish_timer(
-                        crate::stats::Counter::PresentAcquireWaitMicros,
-                        start,
-                    );
-                }
+                crate::stats::count(crate::stats::Counter::PresentAcquireWaitCalls);
+                crate::stats::finish_timer(crate::stats::Counter::PresentAcquireWaitMicros, start);
                 if matches!(acquired, CompositorAcquire::TimedOut) {
                     crate::stats::count(crate::stats::Counter::PresentAcquireTimeouts);
                 }
@@ -4070,15 +4076,17 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
         };
         if matches!(acquired, CompositorAcquire::TimedOut) {
             // Retain the dirty accumulator. Only this window waits; another
-            // window's presenter is completely independent. Wait with the
-            // presentation lock released: a minimized or occluded window can
-            // time out indefinitely, and every producer needs that lock.
-            acquire_timeouts = acquire_timeouts.saturating_add(1);
+            // window's presenter is completely independent. The next wait
+            // starts with the presentation lock released: a minimized or
+            // occluded window can time out indefinitely, and every producer
+            // needs that lock. A driver that answered before the wait was up
+            // has the rest of it slept, so the loop does not spin.
             drop(_presenting);
-            std::thread::park_timeout(compositor_acquire_backoff(acquire_timeouts));
+            if let Some(rest) = wait.checked_sub(asked.elapsed()) {
+                std::thread::park_timeout(rest);
+            }
             continue;
         }
-        acquire_timeouts = 0;
         let ready = match acquired {
             CompositorAcquire::Ready(frame) => frame,
             CompositorAcquire::TimedOut => unreachable!(),
@@ -4389,43 +4397,14 @@ impl Swapchain {
                 if let Some(work) = &scene_work {
                     self.record_scene(device, command_buffer, composite, source, work)?;
                 } else {
-                    match regions {
-                        Some(regions) => {
-                            for region in regions {
-                                let part = appkit::view::Frame {
-                                    x: region.x,
-                                    y: region.y,
-                                    width: region.width.max(0) as u32,
-                                    height: region.height.max(0) as u32,
-                                    ..*frame
-                                };
-                                if let Some(into) = clamp(&part, self.extent) {
-                                    blit(
-                                        device,
-                                        command_buffer,
-                                        source.image,
-                                        source_of(into, frame, (source.width, source.height)),
-                                        composite,
-                                        vk::ImageLayout::GENERAL,
-                                        into,
-                                    );
-                                }
-                            }
-                        }
-                        None => {
-                            if let Some(into) = clamp(frame, self.extent) {
-                                blit(
-                                    device,
-                                    command_buffer,
-                                    source.image,
-                                    source_of(into, frame, (source.width, source.height)),
-                                    composite,
-                                    vk::ImageLayout::GENERAL,
-                                    into,
-                                );
-                            }
-                        }
-                    }
+                    let format = self.composite.as_ref().expect("created above").format;
+                    let transfers = layer_transfers(source, frame, regions, self.extent);
+                    self.record_layer_transfer(
+                        command_buffer,
+                        source,
+                        &transfers,
+                        (composite, format),
+                    )?;
                 }
                 device
                     .end_command_buffer(command_buffer)
@@ -4485,7 +4464,7 @@ impl Swapchain {
             )
         };
         let (prepared, request) = self
-            .prepare_present(if direct { None } else { Some(&[]) }, false)?
+            .prepare_present(&frame, source, if direct { None } else { Some(&[]) }, false)?
             .ok_or("layer compositor failed to reserve present frame")?;
         Ok(PreparedComposite {
             frame,
@@ -4504,13 +4483,7 @@ impl Swapchain {
         let before = self.handle;
         let frame_before = self.frame;
         let direct_slot = ready.prepared.slot;
-        let result = self.finish_present(
-            &ready.frame,
-            ready.source,
-            if ready.direct { None } else { Some(&[]) },
-            ready.prepared,
-            acquired,
-        );
+        let result = self.finish_present(&ready.frame, ready.source, ready.prepared, acquired);
         if ready.direct
             && self.frame != frame_before
             && let Some(single) = self.direct.as_mut()
@@ -4865,6 +4838,7 @@ impl Swapchain {
             blitted: Vec::new(),
             presented: Vec::new(),
             composite: None,
+            display_blit_images: Vec::new(),
             direct: None,
             layers: Vec::new(),
             scene_layers: Vec::new(),
@@ -5189,6 +5163,8 @@ impl Swapchain {
         self.composite_shape = None;
         self.composite_dirty_since = (keep_fifo || keep_direct).then(Instant::now);
         self.format = chosen.format;
+        // Formats and extent may both change; present reserves what it needs.
+        self.display_blit_images.clear();
         self.extent = extent;
         self.images = images;
         if !keep_fifo {
@@ -5398,6 +5374,8 @@ impl Swapchain {
     /// state lock for the blocking image acquisition.
     fn prepare_present(
         &mut self,
+        frame: &appkit::view::Frame,
+        source: PresentSource,
         regions: Option<&[Region]>,
         nonblocking: bool,
     ) -> Result<Option<(PreparedPresent, AcquireRequest)>, String> {
@@ -5414,6 +5392,7 @@ impl Swapchain {
         if let Some(corners) = self.corners.as_mut() {
             corners.prepare(self.extent.width, self.extent.height)?;
         }
+        let transfers = self.plan_present_transfers(frame, source, regions, direct)?;
 
         let in_flight = frame_slots(self.present_mode);
         let slot = self.frame % in_flight;
@@ -5457,6 +5436,7 @@ impl Swapchain {
                 acquired,
                 done,
                 composite,
+                transfers,
             },
             AcquireRequest {
                 handle: self.handle,
@@ -5467,12 +5447,54 @@ impl Swapchain {
         )))
     }
 
+    fn plan_present_transfers(
+        &mut self,
+        frame: &appkit::view::Frame,
+        source: PresentSource,
+        regions: Option<&[Region]>,
+        direct: bool,
+    ) -> Result<PresentTransfers, String> {
+        let logical = logical_image_clip(frame.window, self.extent);
+        if direct {
+            let direct = direct_blit_to(
+                frame,
+                self.extent,
+                appkit::window::presentation_clip(frame.window),
+                (source.width, source.height),
+            );
+            if let Some((from, into)) = direct {
+                self.reserve_display_scratch(source.format, from, self.format, into)?;
+            }
+            return Ok(PresentTransfers {
+                layer: Vec::new(),
+                logical,
+                direct,
+            });
+        }
+        let accumulated = self.composite.as_ref().expect("made above").format;
+        let layer = layer_transfers(source, frame, regions, self.extent);
+        for &(from, into) in &layer {
+            self.reserve_display_scratch(source.format, from, accumulated, into)?;
+        }
+        let shown = match self.corners {
+            Some(_) => corners::FORMAT,
+            None => accumulated,
+        };
+        if let Some(clipped) = logical {
+            self.reserve_display_scratch(shown, clipped, self.format, clipped)?;
+        }
+        Ok(PresentTransfers {
+            layer,
+            logical,
+            direct: None,
+        })
+    }
+
     /// Finish a prepared frame after the presentation engine returns an image.
     fn finish_present(
         &mut self,
         frame: &appkit::view::Frame,
         source: PresentSource,
-        regions: Option<&[Region]>,
         prepared: PreparedPresent,
         acquired: Result<Option<(u32, bool)>, vk::Result>,
     ) -> Result<Option<vk::Result>, String> {
@@ -5496,6 +5518,7 @@ impl Swapchain {
             acquired,
             done,
             composite,
+            transfers,
         } = prepared;
         self.frames[slot].acquire_pending = true;
         // Until a successful queue submission consumes the acquired
@@ -5570,7 +5593,7 @@ impl Swapchain {
             // an overlay blended on the GPU can otherwise escape the frame.
             // Transfer clear is guaranteed to cover stale pixels from prior
             // presents; the compositor's excluded region is opaque black.
-            let logical = logical_image_clip(frame.window, self.extent);
+            let logical = transfers.logical;
             let restricted = logical != Some(whole);
             transition_to_transfer_dst(device, command_buffer, target);
             if restricted {
@@ -5609,43 +5632,13 @@ impl Swapchain {
                     // A layer wholly off the edge of its window contributes
                     // nothing; what the composite already holds is still
                     // what the window shows, so it is presented unchanged.
-                    match regions {
-                        Some(regions) => {
-                            for region in regions {
-                                let part = appkit::view::Frame {
-                                    x: region.x,
-                                    y: region.y,
-                                    width: region.width.max(0) as u32,
-                                    height: region.height.max(0) as u32,
-                                    ..*frame
-                                };
-                                if let Some(into) = clamp(&part, self.extent) {
-                                    blit(
-                                        device,
-                                        command_buffer,
-                                        source.image,
-                                        source_of(into, frame, (source.width, source.height)),
-                                        composite,
-                                        vk::ImageLayout::GENERAL,
-                                        into,
-                                    );
-                                }
-                            }
-                        }
-                        None => {
-                            if let Some(into) = clamp(frame, self.extent) {
-                                blit(
-                                    device,
-                                    command_buffer,
-                                    source.image,
-                                    source_of(into, frame, (source.width, source.height)),
-                                    composite,
-                                    vk::ImageLayout::GENERAL,
-                                    into,
-                                );
-                            }
-                        }
-                    }
+                    let format = self.composite.as_ref().expect("made above").format;
+                    self.record_layer_transfer(
+                        command_buffer,
+                        source,
+                        &transfers.layer,
+                        (composite, format),
+                    )?;
                     let accumulated = self.composite.as_ref().expect("made above");
                     let shown = match &self.corners {
                         Some(corners) => {
@@ -5677,33 +5670,26 @@ impl Swapchain {
                         }
                     };
                     if let Some(clipped) = logical {
-                        copy_or_blit(
-                            device,
+                        self.transfer_for_display(
                             command_buffer,
                             shown,
                             clipped,
                             (target, self.format),
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             clipped,
-                        );
+                        )?;
                     }
                 }
                 None => {
-                    if let Some((from, into)) = direct_blit_to(
-                        frame,
-                        self.extent,
-                        appkit::window::presentation_clip(frame.window),
-                        (source.width, source.height),
-                    ) {
-                        copy_or_blit(
-                            device,
+                    if let Some((from, into)) = transfers.direct {
+                        self.transfer_for_display(
                             command_buffer,
                             (source.image, source.format),
                             from,
                             (target, self.format),
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             into,
-                        );
+                        )?;
                     }
                 }
             }
@@ -5785,13 +5771,12 @@ impl Swapchain {
 fn acquire_compositor_image(
     gpu: &'static Gpu,
     request: &AcquireRequest,
-    wait: bool,
+    wait: Duration,
 ) -> CompositorAcquire {
-    const TIMEOUT_NS: u64 = 20_000_000;
     let Some(api) = gpu.swapchain_api() else {
         return CompositorAcquire::Terminal(vk::Result::ERROR_DEVICE_LOST);
     };
-    let timeout = if wait { TIMEOUT_NS } else { 0 };
+    let timeout = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
     // SAFETY: the live window swapchain and its unused acquisition semaphore
     // remain owned by the worker while it holds the presentation mutex.
     let outcome = unsafe {
@@ -5863,10 +5848,17 @@ unsafe fn keep_top_left(
     }
 }
 
-/// How long the compositor worker sleeps, unlocked, after its `timeouts`th
-/// acquisition in a row that found no image.
-fn compositor_acquire_backoff(timeouts: u32) -> Duration {
-    Duration::from_millis(1 << timeouts.saturating_sub(1).min(5))
+/// How long one acquisition waits for an image: a refresh of the display, by
+/// which a presentation engine that scans out at that rate releases one.
+fn acquire_wait(rate: f32) -> Duration {
+    Duration::from_secs_f32(1.0 / rate)
+}
+
+/// The refresh rate of `window`'s display, or a common one until it is known.
+fn window_refresh_rate(window: sdl3::Window) -> f32 {
+    sdl3::video::cached_window_refresh_rate(window)
+        .unwrap_or(60.0)
+        .max(30.0)
 }
 
 fn classify_compositor_acquire(outcome: Result<(u32, bool), vk::Result>) -> CompositorAcquire {
