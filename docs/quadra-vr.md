@@ -167,6 +167,23 @@ pacing report every 900 frames.
 
 ## What has been checked
 
+### 0.5.0-quadra.8 (Roblox speed and input)
+
+Upstream Rosemary merged up to `4d6cd0e7`. Speed and input changes ported from the
+Studstrap fork (CatPieLeaf's commits), cheaper staging buffers and command
+contexts, release builds with LTO, and `ROSEMARY_PIN_PERFORMANCE_CORES` (off by
+default, not run on a hybrid CPU).
+
+Compared with the same tree without these changes, no new test failures. In
+Winter Russian District at 1920x1080 and quality 10 on a Ryzen 7 5800X and RTX
+3060 Ti (Vulkan, one run per build), average FPS went from 196 to 247 standing
+and from 159 to 257 walking against 0.5.0-quadra.7.
+
+Not checked with this build: VR. Known, and not fixed here: after a window resize
+Roblox can keep rendering at the old size (also in quadra.7); an `opend` helper
+can spin on one core; a focused fullscreen window was held to the display's
+refresh rate.
+
 ### 0.5.0-quadra.7 (frame overhead, zero-geometry globals)
 
 Upstream Rosemary merged up to `0c44c98d`; a global `dlsym` still ends with the
