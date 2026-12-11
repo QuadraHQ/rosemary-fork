@@ -167,6 +167,29 @@ pacing report every 900 frames.
 
 ## What has been checked
 
+### 0.5.0-quadra.9 (second Metal thread, input fix)
+
+Upstream Rosemary merged up to `3135216c`.
+
+- Metal commands are recorded on a thread of their own.
+  `ROSEMARY_METAL_RECORDER_THREAD=0` turns it off.
+- Input is no longer put off while a frame is being presented, a bug in
+  0.5.0-quadra.8 that could delay keys and the mouse.
+- Fixed a crash at exit in apps that use Metal shared events.
+- Fixed the layout of AppKit tables, split views and collection views, and
+  keyboard focus.
+
+In Roblox at 1920x1080 and quality 10 on a Ryzen 7 5800X and RTX 3060 Ti (three
+runs per build), average FPS went from 601 to 711 standing, 413 to 509 turning
+and 448 to 554 walking against 0.5.0-quadra.8. The 1% low while walking did not
+improve (295 to 282, within the spread between runs).
+
+With a 1000 Hz mouse under X11, the median key delay went from 13.5 ms to about
+2.5 ms. Reports of keys sticking were never reproduced, so this may not be their
+only cause.
+
+Not checked with this build: VR, and AMD or Intel graphics.
+
 ### 0.5.0-quadra.8 (Roblox speed and input)
 
 Upstream Rosemary merged up to `4d6cd0e7`. Speed and input changes ported from the
