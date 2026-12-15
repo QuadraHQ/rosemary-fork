@@ -107,6 +107,18 @@ Setup findings:
    Off-CPU it sleeps 16%: 10.4% idle in the run loop between Roblox's frame
    stages (about 70 us per sleep), 3.3% on Roblox's own locks, 1.5% in
    `nextDrawable`. No single Rosemary-made stall.
+
+   `mark_modified` in detail (2026-12-15): Roblox calls `-didModifyRange:`
+   about 430,000 times a second, about 200 bytes each, almost all on one ring
+   buffer a frame, and 99% of calls find the eight-range list full. Keeping
+   the ranges sorted (a binary search instead of two or three scans) and
+   giving the lock its own cache line both left its share unchanged at about
+   5% and fps level; the patch is in `bench-20261214/stale-ranges-experiment.patch`.
+   The time lands on the lock's `lock cmpxchg` and unlock `xchg`, about 100 ns
+   a call, and the guest's copy is cached host memory, so it is neither the
+   search, false sharing with the recorder's binds, nor write-combining.
+   Untested next step: see what the lock instructions wait on (e.g. with
+   `mem_load` events), or avoid a locked operation per call altogether.
 7. **Case-insensitive lookups (measured, no change).** A probe build counted
    about 1,000-1,500 fallback lookups over a join and 90 s of play. None found
    a file, together they read about 76,000 directory entries, and they cost
