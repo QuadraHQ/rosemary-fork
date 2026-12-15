@@ -54,14 +54,16 @@ Setup findings:
 
 ## GPU side
 
-1. **Honour `CAMetalLayer.displaySyncEnabled`.** `nextDrawable` hands a drawable
-   back as soon as its copy to the swapchain finishes, and a separate compositor
-   thread presents once per refresh, so an uncapped game renders frames that are
-   never shown. On macOS, `displaySyncEnabled = YES` (the default) paces
-   `nextDrawable` to the display. The flag is stored (`crates/appkit/src/layer.rs`)
-   but never read on the Vulkan path. A game that clears it keeps unlimited
-   frames. Expected effect: GPU load and power drop by the share of discarded
-   frames, with lower latency. Unmeasured.
+1. **Honour `CAMetalLayer.displaySyncEnabled` (done, opt-in).**
+   `ROSEMARY_METAL_DISPLAY_SYNC=1` paces a layer with the flag set to its
+   display (`f1f40860`). The default stays uncapped. Measured 2026-12-14:
+   Roblox already holds itself to the refresh rate it is told (`NSScreen`'s
+   `maximumFramesPerSecond`). With no `ROSEMARY_SCREEN_REFRESH_RATE` it ran at
+   165 fps (the display's rate) and 35-50% GPU with or without pacing, against
+   450-650 fps and about 80% GPU when told 1000-2000 Hz. Pacing follows the
+   rate the guest is told, so under an override it paces to the override. For
+   Roblox the refresh-rate override is the real cap control; pacing matters
+   for programs that do not limit themselves.
 2. **Narrower barriers.** Every compute pass, and every render pass that writes
    untracked resources, ends with an `ALL_COMMANDS` barrier
    (`crates/metal/src/encoder/bind.rs`, `Encoder::barrier`). Upstream now tracks
@@ -86,14 +88,15 @@ Setup findings:
    lower its nice value, and without it stays at the lower priority.
    `thread_policy_set` keeps nothing (`crates/darwin/src/mach/thread.rs`), but
    Roblox does not import it. Low priority for Roblox.
-6. **Main-thread Rosemary overhead.** From the 12-09 profile:
-   `Encoder::bind_resources_inner` 5.0%, `buffer::mark_modified` 4.2%, `memcpy`
-   3.2%, `CommandBuffer::retain` 1.1%, `objc::class::is_known` 1.1% (per
-   retain/release; already constant-time). The recorder thread has since taken
-   binding and recording. What stays on the calling thread by design is what the
-   game can observe at the call (status, retained references, `mark_modified`
-   on managed buffers), plus parallel render encoders and events. Re-profile to
-   see which of these is still significant.
+6. **Main-thread Rosemary overhead.** Profiled 2026-12-14 (m14, frame
+   pointers, walking): the main thread runs 84% of the time, Roblox's own code
+   71% of that and Rosemary about 15%: `buffer::mark_modified` 5.1%,
+   `CommandHandle::push` 2.9%, `memcpy` 2.1%, a retain-set insert 1.2%,
+   `msg_send` 1.1%. Moving the stale-range count beside its lock (`b3c5938a`)
+   made no difference measurable through server-to-server noise (about 5-8%).
+   Off-CPU it sleeps 16%: 10.4% idle in the run loop between Roblox's frame
+   stages (about 70 us per sleep), 3.3% on Roblox's own locks, 1.5% in
+   `nextDrawable`. No single Rosemary-made stall.
 7. **Case-insensitive lookups.** Every lookup that fails with `ENOENT`
    repeats the path case-insensitively (`crates/prefix/src/ns/case.rs`): an
    `lstat` per component plus a full, uncached `readdir` of the directory.
