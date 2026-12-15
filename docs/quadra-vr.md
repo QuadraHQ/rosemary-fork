@@ -167,6 +167,35 @@ pacing report every 900 frames.
 
 ## What has been checked
 
+### 0.5.0-quadra.10 (Roblox Studio fixes, memory, shaders)
+
+Upstream Rosemary merged up to `519b9593`.
+
+- Roblox Studio's colour picker works: `NSColorPanel` is implemented, so a
+  colour swatch in Properties opens a panel with a colour wheel, brightness
+  and opacity bars and the hex value.
+- Panels dragged out of Studio's dock can be docked again on Wayland. A
+  floating tool panel is now a popup of its window, so it follows the pointer;
+  it cannot leave the window while floating.
+- `ROSEMARY_HUGE_PAGES=0` turns transparent huge pages off. Studio's start page
+  goes from about 2.0 GB to 1.7 GB resident; games run a little slower with it.
+- `NSKeyedArchiver` and `NSKeyedUnarchiver` handle property lists, which Roblox
+  uses to keep its sign-in shared with Studio in the Keychain.
+- `ROSEMARY_METAL_DISPLAY_SYNC=1` honours `CAMetalLayer.displaySyncEnabled`, so a
+  game can be held to the display's refresh rate. Off by default.
+- Shader `mix()` is two fused multiply-adds instead of four ordered operations,
+  still exact at both ends.
+- Release builds are x86-64 only in this fork.
+
+In Roblox at 1920x1080 and quality 10 on a Ryzen 7 5800X and RTX 3060 Ti (three
+runs per build), average FPS went from 648 to 696 standing, 430 to 459 turning
+and 516 to 537 walking against 0.5.0-quadra.9. Runs vary by about 5-8%, so only
+the standing and turning gains are clearly more than noise.
+
+The colour picker and docking were checked by hand in Studio on Wayland
+(niri). Not checked with this build: VR, X11 desktops other than niri's
+xwayland-satellite, and AMD or Intel graphics.
+
 ### 0.5.0-quadra.9 (second Metal thread, input fix)
 
 Upstream Rosemary merged up to `3135216c`.
