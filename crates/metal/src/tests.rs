@@ -3967,7 +3967,11 @@ fn a_copy_reading_what_an_earlier_copy_wrote_waits_for_it() {
         copy_buffer(blit, source, middle, 16);
         assert_eq!(recorded_barriers(command) - before, 0, "the first copy");
         copy_buffer(blit, middle, last, 16);
-        assert_eq!(recorded_barriers(command) - before, 1, "the copy reading it");
+        assert_eq!(
+            recorded_barriers(command) - before,
+            1,
+            "the copy reading it"
+        );
         send_void(blit, "endEncoding");
         send_void(command, "commit");
         send_void(command, "waitUntilCompleted");
