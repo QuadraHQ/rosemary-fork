@@ -107,7 +107,11 @@ pub(super) unsafe extern "C" fn order_after_earlier_passes(receiver: Id, _sel: S
     // SAFETY: an encoder of this crate's.
     unsafe { EncoderHandle::of(receiver) }.call(|encoder| match encoder.kind {
         // A blit's copies wait as they are recorded, so this one waits now.
-        Kind::Blit => encoder.command().flush_hazards(),
+        Kind::Blit => {
+            if encoder.command().flush_hazards() {
+                encoder.copy_accesses.clear();
+            }
+        }
         Kind::Compute | Kind::Render => encoder.writes_elsewhere = true,
     });
 }

@@ -46,6 +46,7 @@ impl Encoder {
             compute_variant: None,
             attachments,
             copies: Hazards::default(),
+            copy_accesses: CopyAccesses::default(),
             writes_elsewhere: false,
             bound,
             set_cache,

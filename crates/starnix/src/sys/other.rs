@@ -38,6 +38,8 @@ pub mod memory {
     pub fn exclude_from_fork(_address: usize, _len: usize) -> std::io::Result<()> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
+
+    pub(crate) use crate::memory::no_dma_buf as dma_buf;
 }
 
 use std::io;
@@ -217,4 +219,9 @@ pub fn link_medium(_name: &std::ffi::CStr) -> Option<crate::net::Link> {
 
 pub fn enter_total_store_order() -> bool {
     false
+}
+
+/// Pages are the granule here.
+pub fn protection_granule() -> Option<u64> {
+    None
 }

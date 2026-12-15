@@ -90,9 +90,10 @@ fn record_synchronize_resource(encoder: &mut Encoder, resource: Id) {
         .src_offset(0)
         .dst_offset(offset)
         .size(length);
-    encoder.track_copy(Operand::Buffer, Operand::Buffer);
-    // What this brings back includes what this encoder's copies wrote.
-    encoder.barrier();
+    encoder.track_copy(
+        Operand::Buffer(device, 0, length),
+        Operand::Buffer(host, offset, length),
+    );
     // SAFETY: recording into this command buffer.
     encoder.record_named("blit synchronizeResource", || unsafe {
         command
@@ -165,7 +166,10 @@ fn record_copy_buffer_to_buffer(
         .src_offset(source_offset)
         .dst_offset(destination_offset)
         .size(size);
-    encoder.track_copy(Operand::Buffer, Operand::Buffer);
+    encoder.track_copy(
+        Operand::Buffer(from, source_offset, size),
+        Operand::Buffer(to, destination_offset, size),
+    );
     // SAFETY: recording into this command buffer.
     encoder.record_named("blit copyBuffer", || unsafe {
         command
@@ -333,7 +337,14 @@ fn record_copy_buffer_to_texture_options(
             height: checked.size[1],
             depth: checked.size[2],
         });
-    encoder.track_copy(Operand::Buffer, Operand::Texture(destination, aspect));
+    encoder.track_copy(
+        Operand::Buffer(buffer, source_offset, total),
+        Operand::Texture(
+            destination,
+            to.image.image,
+            Texels::of(aspect, &checked, checked.size),
+        ),
+    );
     // SAFETY: recording into this command buffer; the image is in GENERAL.
     encoder.record_named("blit copyBufferToTexture", || unsafe {
         command.gpu.device.cmd_copy_buffer_to_image(
@@ -490,7 +501,14 @@ fn record_copy_texture_to_buffer_options(
             height: checked.size[1],
             depth: checked.size[2],
         });
-    encoder.track_copy(Operand::Texture(source, aspect), Operand::Buffer);
+    encoder.track_copy(
+        Operand::Texture(
+            source,
+            from.image.image,
+            Texels::of(aspect, &checked, checked.size),
+        ),
+        Operand::Buffer(buffer, destination_offset, total),
+    );
     // SAFETY: recording into this command buffer; the image is in GENERAL.
     encoder.record_named("blit copyTextureToBuffer", || unsafe {
         command.gpu.device.cmd_copy_image_to_buffer(
@@ -621,9 +639,19 @@ fn record_copy_texture_to_texture(
             height: source_checked.size[1].min(destination_checked.size[1]),
             depth: source_checked.size[2].min(destination_checked.size[2]),
         });
+    let extent = region.extent;
+    let copied = [extent.width, extent.height, extent.depth];
     encoder.track_copy(
-        Operand::Texture(source, from.image.aspect),
-        Operand::Texture(destination, to.image.aspect),
+        Operand::Texture(
+            source,
+            from.image.image,
+            Texels::of(from.image.aspect, &source_checked, copied),
+        ),
+        Operand::Texture(
+            destination,
+            to.image.image,
+            Texels::of(to.image.aspect, &destination_checked, copied),
+        ),
     );
     // SAFETY: recording into this command buffer; both images are in GENERAL.
     encoder.record_named("blit copyTexture", || unsafe {
@@ -658,7 +686,7 @@ fn record_generate_mipmaps(encoder: &mut Encoder, texture: Id) {
     if image.is_texture_buffer() {
         return gpu::trace("generateMipmapsForTexture: of a texture buffer, which has no image");
     }
-    let whole = Operand::Texture(texture, image.image.aspect);
+    let whole = Operand::Texture(texture, image.image.image, Texels::all(&image.image));
     encoder.track_copy(whole, whole);
     let device = &command.gpu.device;
     let vk_command = command.command_buffer;
@@ -670,7 +698,7 @@ fn record_generate_mipmaps(encoder: &mut Encoder, texture: Id) {
     for level in base + 1..base + image.image.levels {
         if level > base + 1 {
             // Each level is made from the one the last blit made.
-            wait_for_previous_blit(command);
+            command.order_copies();
         }
         let next_width = (width / 2).max(1);
         let next_height = (height / 2).max(1);
@@ -718,23 +746,4 @@ fn record_generate_mipmaps(encoder: &mut Encoder, texture: Id) {
         width = next_width;
         height = next_height;
     }
-}
-
-fn wait_for_previous_blit(command: &CommandBuffer) {
-    let memory = vk::MemoryBarrier::default()
-        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-        .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
-    // SAFETY: recording into this command buffer, outside a render pass.
-    unsafe {
-        command.gpu.device.cmd_pipeline_barrier(
-            command.command_buffer,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::DependencyFlags::empty(),
-            &[memory],
-            &[],
-            &[],
-        )
-    };
-    count_barrier();
 }
