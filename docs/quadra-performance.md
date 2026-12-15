@@ -64,20 +64,30 @@ Setup findings:
    rate the guest is told, so under an override it paces to the override. For
    Roblox the refresh-rate override is the real cap control; pacing matters
    for programs that do not limit themselves.
-2. **Narrower barriers.** Every compute pass, and every render pass that writes
-   untracked resources, ends with an `ALL_COMMANDS` barrier
-   (`crates/metal/src/encoder/bind.rs`, `Encoder::barrier`). Upstream now tracks
-   blit copies by byte range (`encoder/hazards.rs`); extend that to compute and
-   render passes so independent work overlaps.
+2. **Narrower barriers (measured, not changed).** A cause probe (2026-12-14)
+   found about 6,000 full barriers a second from render passes with a
+   `visibilityResultBuffer`: each pass's occlusion results are summed into the
+   buffer by a compute shader, and the pass is then treated as writing memory
+   it does not track. Compute encoders add about 1,200 a second; blits into
+   buffers and image hazards are negligible. Narrowing the barrier after the
+   summation to compute and transfer stages measured +4.2% standing, +4.9%
+   turning and -0.3% walking: inside noise, because Roblox is main-thread
+   bound. A correct version must also order a later pass that reads the
+   visibility buffer from a vertex or fragment shader; worth building only for
+   a GPU-bound setup.
 3. **Fewer full-screen copies per frame.** A frame can be copied from the
    drawable to an accumulator to the swapchain, sometimes with a compositing
    shader in between. `fast_direct_layer` (`crates/metal/src/swapchain/mod.rs`)
    already skips one copy for a single full-window layer under
    `IMMEDIATE`/`MAILBOX`. Rendering straight into the swapchain image where
    that's allowed would remove the rest.
-4. **Shader quality.** Profile Roblox's hottest translated shaders. The
-   2026-12-08 runs measured `ROSEMARY_METAL_MAP_MIX_TO_FMIX=1` at +7.5% average
-   fps (267 vs 249), but that toggle is inaccurate by design.
+4. **Shader quality (one change made).** `ROSEMARY_METAL_PROFILE` shows one
+   pipeline (`air-e93e7b50...` + `air-9b0d5109...`, about 7 draws a frame) taking
+   45% of device time. Its fragment shader carried 60 `NoContraction`
+   decorations from 15 `mix()` calls. `mix` now lowers to
+   `fma(a, y, fma(-a, x, x))` (`4d2f9957`): exact at both ends fused or not,
+   two instructions instead of four, nothing forbidding contraction. A GPU test
+   checks the ends bit for bit and fails under the driver's `FMix`.
 
 ## CPU side (not Metal)
 
@@ -97,34 +107,36 @@ Setup findings:
    Off-CPU it sleeps 16%: 10.4% idle in the run loop between Roblox's frame
    stages (about 70 us per sleep), 3.3% on Roblox's own locks, 1.5% in
    `nextDrawable`. No single Rosemary-made stall.
-7. **Case-insensitive lookups.** Every lookup that fails with `ENOENT`
-   repeats the path case-insensitively (`crates/prefix/src/ns/case.rs`): an
-   `lstat` per component plus a full, uncached `readdir` of the directory.
-   Games probe for many files that don't exist, so this may cost time during
-   joins and loading. Measure with `strace -c` during a join; if it shows up,
-   cache listings per directory keyed by its mtime.
+7. **Case-insensitive lookups (measured, no change).** A probe build counted
+   about 1,000-1,500 fallback lookups over a join and 90 s of play. None found
+   a file, together they read about 76,000 directory entries, and they cost
+   43 ms in all. Not worth a cache.
 
 ## Compatibility
 
 Seen in `~/.local/share/quadra/logs/roblox.log` (2026-12-13) as unresolved
 imports. Still missing after the 2026-12-14 upstream merge:
 
-8. **Foundation classes:** `NSOrderedSet`/`NSMutableOrderedSet`,
-   `NSKeyedUnarchiver` (only nib loading has one, `crates/appkit/src/nib.rs`),
-   `NSKeyedArchiver`, `NSAssertionHandler`, `NSBackgroundActivityScheduler`.
-   Generic Foundation, worth implementing.
-9. **libresolv's `si_*` async lookups** (`si_async_call`, `si_module_with_name`,
-   ...), which libinfo uses for async DNS.
-10. Expected to stay absent: `AVCapture*` (camera), `CoreML`, `CNContact*`,
-    `MTLCaptureManager`. Check that each fails the way macOS does when it is
-    unavailable, rather than crashing.
+8. **Foundation classes.** `ROSEMARY_NAME_MISSING_CLASSES=1` makes every
+   missing class abort on its first message. The first hit, 0.28 s after
+   launch, was `+[NSKeyedArchiver archivedDataWithRootObject:requiringSecureCoding:error:]`:
+   Roblox keeps the `.ROBLOSECURITY` cookie it shares with Studio in the
+   Keychain as an archived dictionary. `NSKeyedArchiver` and
+   `NSKeyedUnarchiver` now handle property-list graphs (`3e601750`). With
+   them in place, startup, a join and 90 s of play touch none of the other
+   13 missing classes (`NSAssertionHandler`, `NSBackgroundActivityScheduler`,
+   `NSMutableOrderedSet`, CoreML, AVCapture, Contacts, `MTLCaptureManager`).
+   Still unbound and untouched on that path: ImageIO (16 functions, likely
+   screenshots), VideoToolbox and CoreMedia HEVC (video encoding),
+   `CVMetalTextureCache`, two CoreText type IDs, `host_processor_info` and
+   `audit_token_to_pid`.
+9. **libresolv's `si_*` (not needed).** Only libresolv's `dns_async_*` calls
+   them; Roblox imports `res_9_init` and `res_9_close` alone.
 
 ## Housekeeping
 
-- The log line for an unsupported presentation mode prints
-  `LazyLock(Some(MAILBOX))` (`crates/metal/src/swapchain/present.rs`); print
-  the mode itself. The same log shows that this machine's compositor doesn't
-  offer `MAILBOX` and falls back to `FIFO`.
+- Fixed (`a27cedca`): the log line for an unsupported presentation mode
+  printed `LazyLock(Some(MAILBOX))`.
 - `shims::openat` tests are flaky under parallel runs: their `umask()` helper
   sets the process-wide umask to `0o777` for a moment while sibling tests
   create files. This predates the 2026-12-14 merge.
