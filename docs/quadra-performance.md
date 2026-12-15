@@ -22,6 +22,36 @@ commit measured 18-24% higher average fps than quadra.8, with the 1% low
 unchanged. Rosemary's main-thread share is lower now than the profile shows.
 **Re-measure before starting any item below.**
 
+### Baseline, 2026-12-14
+
+Harness in `~/Documents/QuadraHQ/bench-20261214` (the 2026-12-09 harness with
+fixes). Roblox 0.751, 1920x1080 window maximized to the edges, `MAILBOX`,
+`scx_lavd` in gaming mode, background services stopped (other load about 10%),
+three alternating rounds per variant. `q9` is `v0.5.0-quadra.9`; `m14` is
+`quadra-vr` after the 2026-12-14 upstream merge.
+
+| phase | q9 avg / 1% low | m14 avg / 1% low | change |
+| --- | --- | --- | --- |
+| stand | 601 / 342 | 643 / 366 | +7.1% / +6.9% |
+| turn | 415 / 154 | 459 / 160 | +10.4% / +4.4% |
+| walk | 501 / 265 | 554 / 274 | +10.4% / +3.5% |
+
+GPU was 68-84% busy and the main thread 78-84% busy, with no run-queue wait:
+neither is maxed. The main thread blocks about 3 times a frame for about 20% of
+its time. Finding out what it waits on is the next measurement.
+
+Setup findings:
+
+- A niri **fullscreen** window is scanned out directly, and Roblox is then held
+  to the display's refresh (165 fps here) even under `MAILBOX`. A window
+  maximized to the edges is composited and is not.
+- `lsfg-vk` (`~/.local/share/vulkan/implicit_layer.d`) is an implicit layer with
+  no opt-in variable, so it loads into every Vulkan program, Roblox included.
+  It currently fails to start (its shader DLL is missing), and while it is
+  loaded MangoHud writes no frame log. The harness sets `DISABLE_LSFGVK=1`.
+- MangoHud 0.8.4 writes no frame log under `no_display`; the harness shows a
+  small FPS-only HUD instead.
+
 ## GPU side
 
 1. **Honour `CAMetalLayer.displaySyncEnabled`.** `nextDrawable` hands a drawable
@@ -49,16 +79,13 @@ unchanged. Rosemary's main-thread share is lower now than the profile shows.
 
 ## CPU side (not Metal)
 
-5. **Apply thread QoS and scheduling policy.** `pthread_set_qos_class_self_np`
-   only records the class (`crates/darwin/src/pthread/mod.rs`), and
-   `thread_policy_set` keeps nothing (`crates/darwin/src/mach/thread.rs`). On a
-   Mac, background threads (streaming, logging, telemetry) run below the main
-   and render threads, and audio gets time-constraint (real-time) scheduling.
-   Here every thread is equal, so background work competes with the frame.
-   Lowering priority via per-thread `nice` is unprivileged on Linux, and
-   raising it needs rtkit or `CAP_SYS_NICE`. Host-specific parts go in
-   `starnix`. Expected effect: better 1% lows and fewer stutters while loading.
-   Unmeasured.
+5. **Thread QoS (mostly done).** `pthread_set_qos_class_self_np` already maps
+   the classes at or below default to a nice value on Linux (background 10,
+   utility 5, default 0; `crates/darwin/src/pthread/mod.rs`). Two gaps remain.
+   A thread moved back up from background to default needs `RLIMIT_NICE` to
+   lower its nice value, and without it stays at the lower priority.
+   `thread_policy_set` keeps nothing (`crates/darwin/src/mach/thread.rs`), but
+   Roblox does not import it. Low priority for Roblox.
 6. **Main-thread Rosemary overhead.** From the 12-09 profile:
    `Encoder::bind_resources_inner` 5.0%, `buffer::mark_modified` 4.2%, `memcpy`
    3.2%, `CommandBuffer::retain` 1.1%, `objc::class::is_known` 1.1% (per
