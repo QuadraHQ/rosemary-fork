@@ -152,5 +152,3 @@ imports. Still missing after the 2026-12-14 upstream merge:
 - `shims::openat` tests are flaky under parallel runs: their `umask()` helper
   sets the process-wide umask to `0o777` for a moment while sibling tests
   create files. This predates the 2026-12-14 merge.
-- Release CI builds x86-64 only in this fork (`b3784e80`); revert that commit to
-  restore upstream's aarch64 job.
