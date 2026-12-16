@@ -1,4 +1,4 @@
-# Quadra's fork (QuadraHQ/rosemary-fork): upstream's release workflow, without the aarch64 Linux build. A v* tag whose version
+# Quadra's fork (QuadraHQ/rosemary-fork): upstream's release workflow, unchanged. A v* tag whose version
 # matches Cargo.toml (for example v0.5.0-quadra.1) builds and publishes the AppImage and checksums.
 name: release
 
@@ -37,13 +37,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Quadra's fork: x86-64 only for now, since its users are on x86-64.
-        # Upstream's aarch64 entry was:
-        #   - arch: aarch64
-        #     runner: ubuntu-24.04-arm
         include:
           - arch: x86_64
             runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
 
