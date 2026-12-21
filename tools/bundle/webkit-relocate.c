@@ -4,9 +4,10 @@
  * WebKitGTK finds its helper processes, bwrap and xdg-dbus-proxy at paths
  * fixed when it was built, and has no run-time override outside developer
  * builds. The bundler adds this library to libwebkitgtk's and
- * libjavascriptcoregtk's DT_NEEDED, ahead of GIO, so their calls into the two
- * spawn functions below come here first, in every process that loads them and
- * without LD_PRELOAD. Each call is passed on with those paths rewritten:
+ * libjavascriptcoregtk's DT_NEEDED and renames their imports of GLib's two
+ * spawn functions to the r_ ones below. Defining GLib's own names here instead
+ * would only work while no GIO comes earlier in the lookup order, as it does
+ * in the web process. Each call is passed on with those paths rewritten:
  *
  *   BAKED_LIBEXEC     -> <root>/libexec/webkitgtk-6.0
  *   BAKED_BWRAP       -> the host's bwrap, else the bundle's copy
@@ -45,11 +46,12 @@ typedef struct _GSubprocess GSubprocess;
 typedef struct _GError GError;
 typedef void (*GSpawnChildSetupFunc)(void *data);
 
-typedef GSubprocess *(*spawnv_fn)(GSubprocessLauncher *, const char *const *, GError **);
-typedef int (*spawn_sync_fn)(const char *, char **, char **, int, GSpawnChildSetupFunc, void *,
-                             char **, char **, int *, GError **);
-typedef void (*setenv_fn)(GSubprocessLauncher *, const char *, const char *, int);
-typedef void (*unsetenv_fn)(GSubprocessLauncher *, const char *);
+/* GLib's, which whatever loaded WebKit has loaded too. */
+GSubprocess *g_subprocess_launcher_spawnv(GSubprocessLauncher *, const char *const *, GError **);
+int g_spawn_sync(const char *, char **, char **, int, GSpawnChildSetupFunc, void *, char **, char **, int *,
+                 GError **);
+void g_subprocess_launcher_setenv(GSubprocessLauncher *, const char *, const char *, int);
+void g_subprocess_launcher_unsetenv(GSubprocessLauncher *, const char *);
 
 static const char *const BWRAP_CANDIDATES[] = {"/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap", NULL};
 static const char *const DBUS_PROXY_CANDIDATES[] = {
@@ -427,13 +429,10 @@ static int push_flatpak_spawn(struct args *a, const char *const *argv, size_t *n
     return 0;
 }
 
-GSubprocess *g_subprocess_launcher_spawnv(GSubprocessLauncher *launcher, const char *const *argv, GError **error)
+GSubprocess *r_subprocess_launcher_spawnv(GSubprocessLauncher *launcher, const char *const *argv, GError **error)
 {
-    static spawnv_fn next;
-    if (!next)
-        next = (spawnv_fn)dlsym(RTLD_NEXT, "g_subprocess_launcher_spawnv");
     if (!argv || !argv[0] || (baked(argv[0]) < 0 && !names_flatpak_spawn(argv[0])) || !located())
-        return next(launcher, argv, error);
+        return g_subprocess_launcher_spawnv(launcher, argv, error);
 
     struct args out = {0};
     const char *program = argv[0];
@@ -483,27 +482,21 @@ GSubprocess *g_subprocess_launcher_spawnv(GSubprocessLauncher *launcher, const c
 
     /* bwrap itself when it is the host's, and flatpak-spawn. */
     if (!from_bundle(out.v[0])) {
-        static setenv_fn set;
-        static unsetenv_fn unset;
-        if (!set) {
-            set = (setenv_fn)dlsym(RTLD_DEFAULT, "g_subprocess_launcher_setenv");
-            unset = (unsetenv_fn)dlsym(RTLD_DEFAULT, "g_subprocess_launcher_unsetenv");
-        }
         const char *host = host_library_path();
-        if (host && *host && set)
-            set(launcher, "LD_LIBRARY_PATH", host, 1);
-        else if (unset)
-            unset(launcher, "LD_LIBRARY_PATH");
+        if (host && *host)
+            g_subprocess_launcher_setenv(launcher, "LD_LIBRARY_PATH", host, 1);
+        else
+            g_subprocess_launcher_unsetenv(launcher, "LD_LIBRARY_PATH");
     }
 
-    GSubprocess *process = next(launcher, (const char *const *)out.v, error);
+    GSubprocess *process = g_subprocess_launcher_spawnv(launcher, (const char *const *)out.v, error);
     drop(&out);
     return process;
 
 fail:
     drop(&out);
     /* Run what WebKit asked for; it reports the failure better than this can. */
-    return next(launcher, argv, error);
+    return g_subprocess_launcher_spawnv(launcher, argv, error);
 }
 
 /* The host's environment for a host program: the bundle's LD_LIBRARY_PATH
@@ -531,29 +524,34 @@ static char **host_environment(char **allocated)
 }
 
 /* WebKit's check that bwrap works inside a container (WTF::Sandbox). */
-int g_spawn_sync(const char *working_directory, char **argv, char **envp, int flags,
+int r_spawn_sync(const char *working_directory, char **argv, char **envp, int flags,
                  GSpawnChildSetupFunc child_setup, void *user_data, char **standard_output,
                  char **standard_error, int *wait_status, GError **error)
 {
-    static spawn_sync_fn next;
-    if (!next)
-        next = (spawn_sync_fn)dlsym(RTLD_NEXT, "g_spawn_sync");
     if (!argv || !argv[0] || envp || !names_bwrap(argv[0]) || !located())
-        return next(working_directory, argv, envp, flags, child_setup, user_data, standard_output,
-                    standard_error, wait_status, error);
+        return g_spawn_sync(working_directory, argv, envp, flags, child_setup, user_data, standard_output,
+                            standard_error, wait_status, error);
 
     struct args out = {0};
     char **env = NULL;
     char *entry = NULL;
-    if (push_program(&out, argv[0]))
+    /* What bwrap runs here is the host's `true`, so the environment is the
+     * host's too, and the bundle's own bwrap gets its libraries by option. */
+    const char *libraries = getenv("LD_LIBRARY_PATH");
+    if (self.bundled_glibc && from_bundle(self.bwrap) && libraries) {
+        if (push(&out, self.loader, 0) || push(&out, "--library-path", 0) || push(&out, libraries, 0)
+            || push(&out, self.bwrap, 0))
+            goto fail;
+    } else if (push_program(&out, argv[0])) {
         goto fail;
+    }
     for (size_t i = 1; argv[i]; i++)
         if (push_rewritten(&out, argv[i]))
             goto fail;
-    if (!from_bundle(out.v[0]) && !(env = host_environment(&entry)))
+    if (!(env = host_environment(&entry)))
         goto fail;
-    int result = next(working_directory, out.v, env, flags, child_setup, user_data, standard_output,
-                      standard_error, wait_status, error);
+    int result = g_spawn_sync(working_directory, out.v, env, flags, child_setup, user_data, standard_output,
+                              standard_error, wait_status, error);
     free(entry);
     free(env);
     drop(&out);
@@ -561,6 +559,6 @@ int g_spawn_sync(const char *working_directory, char **argv, char **envp, int fl
 
 fail:
     drop(&out);
-    return next(working_directory, argv, envp, flags, child_setup, user_data, standard_output,
-                standard_error, wait_status, error);
+    return g_spawn_sync(working_directory, argv, envp, flags, child_setup, user_data, standard_output,
+                        standard_error, wait_status, error);
 }

@@ -35,8 +35,8 @@ let
   webkitHelpers = "${webkit}/libexec/webkitgtk-6.0";
 
   # WebKitGTK runs its helpers, bwrap and xdg-dbus-proxy from store paths fixed
-  # at build time. This library, added to WebKit's own DT_NEEDED, rewrites them
-  # when they are spawned; see tools/bundle/webkit-relocate.c.
+  # at build time. WebKit's spawn calls are pointed at this library, which
+  # rewrites them; see tools/bundle/webkit-relocate.c.
   relocate = stdenv.mkDerivation {
     pname = "rosemary-webkit-relocate";
     inherit (rosemary) version;
@@ -165,6 +165,10 @@ let
     add_needed = {
       "libwebkitgtk-6.0.so.4" = [ "librosemary-webkit.so" ];
       "libjavascriptcoregtk-6.0.so.1" = [ "librosemary-webkit.so" ];
+    };
+    rename_symbols = {
+      "libwebkitgtk-6.0.so.4".g_subprocess_launcher_spawnv = "r_subprocess_launcher_spawnv";
+      "libjavascriptcoregtk-6.0.so.1".g_spawn_sync = "r_spawn_sync";
     };
     conf = [
       "default_env.GIO_EXTRA_MODULES=@ROOT@/lib/gio/modules"

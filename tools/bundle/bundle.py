@@ -380,6 +380,7 @@ class Bundler:
             os.chmod(dest, 0o755)
             original = sha256(real)
             elf = Elf(dest)
+            self.rename_symbols(dest, self.cfg.get("rename_symbols", {}).get(elf.soname or base, {}))
             needs = elf.glibc_requirement() if elf.valid else None
             if elf.valid:
                 self.requirements.append(needs)
@@ -387,8 +388,6 @@ class Bundler:
                 self.patchelf("--set-rpath", self.rpath_for(lib.dest), dest)
                 self.replace_absolute_needed(real, dest)
                 for added in self.cfg.get("add_needed", {}).get(elf.soname or base, []):
-                    # Ahead of everything else it needs, so its symbols come
-                    # first in this library's lookup scope.
                     self.patchelf("--add-needed", added, dest)
                 # An executable that got in here would need an interpreter,
                 # so say so rather than ship it. A library with one of its
@@ -415,6 +414,21 @@ class Bundler:
         if dest == "lib":
             return "$ORIGIN"
         return "$ORIGIN:$ORIGIN/" + os.path.relpath("lib", dest)
+
+    def rename_symbols(self, dest, names):
+        """Rename imports in place; patchelf only can from 0.18, newer than nixpkgs'."""
+        if not names:
+            return
+        with open(dest, "rb") as f:
+            data = f.read()
+        for old, new in names.items():
+            assert len(old) == len(new), f"{old} and {new} differ in length"
+            entry = b"\0" + old.encode() + b"\0"
+            if entry not in data:
+                self.errors.append(f"{os.path.basename(dest)} does not import {old}")
+            data = data.replace(entry, b"\0" + new.encode() + b"\0")
+        with open(dest, "wb") as f:
+            f.write(data)
 
     def replace_absolute_needed(self, real, dest):
         for name in sorted(self.absolute_needed.get(real, ())):
