@@ -1,5 +1,5 @@
-# Quadra's fork (QuadraHQ/rosemary-fork): upstream's release workflow, unchanged. A v* tag whose version
-# matches Cargo.toml (for example v0.5.0-quadra.1) builds and publishes the AppImage and checksums.
+# Quadra's fork (QuadraHQ/rosemary-fork): upstream's release workflow plus build-linux-system. A v* tag whose version
+# matches Cargo.toml (for example v0.5.0-quadra.1) builds and publishes the release.
 name: release
 
 on:
@@ -136,6 +136,135 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  # The binary and SDL3, without Nix. Every other library is the host's: Vulkan
+  # and WebKitGTK are opened by soname at run time, and the distribution's
+  # WebKitGTK knows its own bwrap and helpers. SDL3 is bundled because few
+  # distributions have 3.4. Built on 24.04, not 26.04, whose libm would raise
+  # the glibc a host needs to 2.43.
+  build-linux-system:
+    name: package (${{ matrix.arch }}-linux, system libraries)
+    needs: launcher
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      SDL_VERSION: "3.4.22"
+      SDL_SHA256: 60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Version
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          echo "name=Rosemary-${version}-${{ matrix.arch }}-linux" >> "$GITHUB_OUTPUT"
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config \
+            libcurl4-openssl-dev zlib1g-dev libxkbcommon-dev \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev libjack-dev libsndio-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
+            libxss-dev libxtst-dev libwayland-dev libdecor-0-dev libdrm-dev libgbm-dev \
+            libgl1-mesa-dev libgles2-mesa-dev libegl1-mesa-dev libdbus-1-dev \
+            libibus-1.0-dev libudev-dev
+
+      # SDL_DEPS_SHARED opens the window system and audio libraries at run time,
+      # so a host missing one still loads SDL.
+      - name: Build SDL3
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -sSfLO "https://github.com/libsdl-org/SDL/releases/download/release-${SDL_VERSION}/SDL3-${SDL_VERSION}.tar.gz"
+          echo "${SDL_SHA256}  SDL3-${SDL_VERSION}.tar.gz" | sha256sum --check
+          tar -xzf "SDL3-${SDL_VERSION}.tar.gz"
+          cmake -S "SDL3-${SDL_VERSION}" -B sdl-build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl" -DCMAKE_INSTALL_LIBDIR=lib \
+            -DSDL_DEPS_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF
+          cmake --build sdl-build --parallel "$(nproc)"
+          cmake --install sdl-build --strip
+          echo "PKG_CONFIG_PATH=$RUNNER_TEMP/sdl/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      # The library path makes dlopen find the bundled SDL3.
+      - name: Build
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable rustc --locked --release --package rosemary --bin rosemary -- \
+            -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib'
+
+      - name: Stage
+        run: |
+          install -Dm755 target/release/rosemary stage/Rosemary/bin/rosemary
+          install -Dm755 "$RUNNER_TEMP/sdl/lib/libSDL3.so.0" stage/Rosemary/lib/libSDL3.so.0
+          install -Dm644 packaging/linux/README.txt stage/Rosemary/README.txt
+          install -Dm644 LICENSE stage/Rosemary/share/doc/rosemary/LICENSE
+          install -Dm644 "$RUNNER_TEMP/SDL3-${SDL_VERSION}/LICENSE.txt" \
+            stage/Rosemary/share/doc/rosemary/LICENSE.SDL3
+
+      - name: Test
+        run: |
+          set -euo pipefail
+          bin=stage/Rosemary/bin/rosemary
+          sdl=stage/Rosemary/lib/libSDL3.so.0
+          needed() { readelf -d "$1" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'; }
+          needed "$bin"
+          # A library linked rather than opened at run time would stop Rosemary
+          # from starting on a host without it.
+          if needed "$bin" | grep -E 'SDL3|vulkan|webkit|gtk'; then
+            echo "::error::rosemary links a library it should open at run time"
+            exit 1
+          fi
+          if needed "$sdl" | grep -vE '^(libc|libm|ld-linux.*)\.so'; then
+            echo "::error::SDL3 links more than glibc"
+            exit 1
+          fi
+          readelf -d "$bin" | grep -F 'RUNPATH' | grep -F '[$ORIGIN/../lib]'
+          export HOME="$RUNNER_TEMP/home" ROSEMARY_PREFIX_SETUP=none
+          mkdir -p "$HOME"
+          out=$("$bin" run /nonexistent 2>&1 || true)
+          echo "$out"
+          grep -q "No such file" <<<"$out"
+
+      - name: Collect
+        env:
+          NAME: ${{ steps.version.outputs.name }}
+        run: |
+          set -euo pipefail
+          mkdir dist
+          tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
+            -C stage -cf - Rosemary | gzip -9n > "dist/${NAME}.tar.gz"
+          (cd dist && sha256sum -- * | tee SHA256SUMS.${{ matrix.arch }}-linux)
+
+      - name: Attest
+        if: github.event_name == 'push'
+        id: attest
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*.tar.gz
+
+      - name: Copy attestation to the correct directory
+        if: github.event_name == 'push'
+        run: cp '${{ steps.attest.outputs.bundle-path }}' 'dist/${{ steps.version.outputs.name }}.intoto.jsonl'
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.version.outputs.name }}
+          path: dist/
+          if-no-files-found: error
+
   # FreeBSD has no Nix to bundle from: the binary links the base system and
   # packages, so it is built on the oldest supported FreeBSD release and runs
   # on every later one. See packaging/freebsd/README.txt.
@@ -247,7 +376,7 @@ jobs:
 
   release:
     name: release
-    needs: [build, build-freebsd, build-macos]
+    needs: [build, build-linux-system, build-freebsd, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
