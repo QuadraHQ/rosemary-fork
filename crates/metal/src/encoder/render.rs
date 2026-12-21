@@ -188,6 +188,8 @@ pub(super) unsafe extern "C" fn draw_indexed_primitives_indirect(
         let Some((device, command)) = encoder.prepare_draw(primitive, 0) else {
             return;
         };
+        // An indirect draw's first index is in the argument buffer.
+        let (index_type, _) = index_format(index_type);
         encoder.bind_index_buffer(device, command, index_type, index_buffer, index_offset);
         // SAFETY: only a buffer of this crate's is ever bound.
         let buffer = unsafe { object::body_ref::<Buffer>(indirect) }.device_buffer();
@@ -195,6 +197,14 @@ pub(super) unsafe extern "C" fn draw_indexed_primitives_indirect(
         encoder
             .record(|| unsafe { device.cmd_draw_indexed_indirect(command, buffer, offset, 1, 20) });
     });
+}
+
+fn index_format(index_type: u64) -> (vk::IndexType, u64) {
+    const UINT32: u64 = 1; // MTLIndexTypeUInt32
+    match index_type {
+        UINT32 => (vk::IndexType::UINT32, size_of::<u32>() as u64),
+        _ => (vk::IndexType::UINT16, size_of::<u16>() as u64),
+    }
 }
 
 impl Encoder {
@@ -221,20 +231,25 @@ impl Encoder {
         else {
             return;
         };
-        self.bind_index_buffer(
-            device,
-            command,
-            u64::from(draw.index_type),
-            draw.buffer,
-            draw.offset,
-        );
+        // Keep the index buffer bound across draws at different offsets.
+        // Vulkan's firstIndex counts whole indices and is only 32 bits.
+        let (index_type, stride) = index_format(u64::from(draw.index_type));
+        let (index_offset, first_index) = if draw.offset != 0
+            && draw.offset.is_multiple_of(stride)
+            && let Ok(first) = u32::try_from(draw.offset / stride)
+        {
+            (0, first)
+        } else {
+            (draw.offset, 0)
+        };
+        self.bind_index_buffer(device, command, index_type, draw.buffer, index_offset);
         // SAFETY: recording into this command buffer.
         self.record(|| unsafe {
             device.cmd_draw_indexed(
                 command,
                 draw.count,
                 draw.instances,
-                0,
+                first_index,
                 draw.base_vertex,
                 draw.base_instance,
             );
@@ -245,20 +260,13 @@ impl Encoder {
         &mut self,
         device: &ash::Device,
         command: vk::CommandBuffer,
-        index_type: u64,
+        index_type: vk::IndexType,
         index_buffer: Id,
         index_offset: u64,
     ) {
         // SAFETY: only a buffer of this crate's is ever bound.
         let buffer = unsafe { object::body_ref::<Buffer>(index_buffer) };
-        let binding = (
-            buffer.device_buffer(),
-            index_offset,
-            match index_type {
-                1 => vk::IndexType::UINT32,
-                _ => vk::IndexType::UINT16,
-            },
-        );
+        let binding = (buffer.device_buffer(), index_offset, index_type);
         if self.index_buffer != binding {
             self.index_buffer = binding;
             // SAFETY: recording into this command buffer.
