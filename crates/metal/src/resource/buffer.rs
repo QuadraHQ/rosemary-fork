@@ -214,6 +214,7 @@ pub(crate) fn wrap_buffer(
     object::make(
         c"RosemaryMTLBuffer",
         Buffer {
+            argument: Default::default(),
             gpu,
             inner,
             options,
@@ -311,6 +312,9 @@ pub(crate) fn leaking() -> bool {
 
 pub(super) unsafe extern "C" fn buffer_dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: a buffer of this crate's.
+    unsafe { object::body_ref::<Buffer>(receiver) }
+        .argument
+        .unregister();
     let buffer = unsafe { object::body::<Buffer>(receiver) };
     if tracing_buffers() {
         eprintln!(

@@ -84,6 +84,9 @@ struct BufferBinding {
     /// Whether `buffer` is an upload chunk `-setBytes:` copied into, whose
     /// offset can be a dynamic one.
     uploaded: bool,
+    /// The guest's buffer, for reading an argument buffer's records. Null for
+    /// copied bytes. Kept by the command buffer's handle.
+    object: Id,
 }
 
 impl Default for BufferBinding {
@@ -94,6 +97,7 @@ impl Default for BufferBinding {
             end: 0,
             range: vk::WHOLE_SIZE,
             uploaded: false,
+            object: std::ptr::null_mut(),
         }
     }
 }

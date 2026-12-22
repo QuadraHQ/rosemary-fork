@@ -13,6 +13,12 @@ pub(super) unsafe extern "C" fn set_compute_pipeline(receiver: Id, _sel: Sel, pi
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { EncoderHandle::of(receiver) };
     encoder.keep(pipeline);
+    if !pipeline.is_null() {
+        // SAFETY: only a pipeline of this crate's is ever set.
+        encoder.record_indirect_here(
+            &unsafe { object::body_ref::<ComputePipeline>(pipeline) }.layouts,
+        );
+    }
     encoder.call(move |encoder| encoder.compute_pipeline = pipeline);
 }
 
@@ -283,6 +289,7 @@ impl Encoder {
                 end: body.inner.length,
                 range: vk::WHOLE_SIZE,
                 uploaded: false,
+                object: buffer,
             }
         };
     }
@@ -314,6 +321,7 @@ impl Encoder {
                 end: offset + length,
                 range: length,
                 uploaded: true,
+                object: std::ptr::null_mut(),
             };
         }
     }

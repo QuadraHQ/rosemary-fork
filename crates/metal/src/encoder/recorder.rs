@@ -792,7 +792,24 @@ impl EncoderHandle {
             return;
         }
         self.keep(pipeline);
+        if !pipeline.is_null() {
+            // SAFETY: only a pipeline of this crate's is ever set.
+            self.record_indirect_here(
+                &unsafe { object::body_ref::<RenderPipeline>(pipeline) }.layouts,
+            );
+        }
         self.emit(Op::SetRenderPipeline(pipeline));
+    }
+
+    /// Move to the guest's thread for a pipeline which reads argument buffers.
+    /// Their records are read as a draw is recorded, and the guest may encode
+    /// others or release what they name once the draw's call returns.
+    pub fn record_indirect_here(&mut self, layouts: &Layouts) {
+        if self.here.is_none() && layouts.indirect.contains(&true) {
+            record_here(self.command);
+            // SAFETY: nothing of this command buffer is outstanding.
+            self.here = unsafe { CommandBuffer::of(self.command) }.encoder.take();
+        }
     }
 
     pub fn set_depth_stencil(&mut self, state: Id) {

@@ -1882,7 +1882,11 @@ fn creation_flags(style_mask: usize, transparent: bool, api: Api) -> u64 {
     // nothing, as a menu with rounded corners does. The guest asked for its
     // alpha to show, so X11 is no exception: without a compositing manager
     // those pixels are black, as they are when flattened.
-    if transparent {
+    //
+    // GL content's alpha never shows, and on X11 the flag changes the visual,
+    // which a context has to share with every window it is made current on.
+    let one_visual = matches!(api, Api::OpenGl) && sdl3::video::is_x11();
+    if transparent && !one_visual {
         flags |= sdl3::video::flags::TRANSPARENT;
     }
     flags
@@ -1950,6 +1954,12 @@ pub fn rebuild_for_opengl(receiver: Id) -> bool {
     }
     let want = presentation(window);
     remake(receiver, Api::OpenGl, want)
+}
+
+/// A direct GL window has no backing store for compositing partial views.
+pub(crate) fn rebuild_for_compositing(receiver: Id) -> bool {
+    let window = window_of(receiver);
+    !draws_with_opengl(window.sdl) || remake(receiver, Api::Undecided, presentation(window))
 }
 
 /// Replace `receiver`'s SDL window with one made for `api` and `want`, keeping
