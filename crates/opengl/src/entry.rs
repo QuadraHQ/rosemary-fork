@@ -17,7 +17,6 @@ fn enable_mipmap_perf_hack() -> bool {
 /// This crate's own `libGL` function `name`, where it has one.
 pub fn address(name: &str) -> Option<u64> {
     let f = match name {
-        "glDrawElements" => draw_elements as *const (),
         "glBindVertexArrayAPPLE" => bind_vertex_array as *const (),
         "glGenVertexArrays" | "glGenVertexArraysAPPLE" => gen_vertex_arrays as *const (),
         "glDeleteVertexArrays" | "glDeleteVertexArraysAPPLE" => delete_vertex_arrays as *const (),
@@ -37,52 +36,14 @@ pub fn address(name: &str) -> Option<u64> {
         "glGenerateMipmap" if apple_gl().is_some() && enable_mipmap_perf_hack() => {
             generate_mipmap as *const ()
         }
-        _ => return crate::profile::address(name),
+        _ => return crate::buffers::address(name).or_else(|| crate::profile::address(name)),
     };
     Some(f as usize as u64)
 }
 
-const ELEMENT_ARRAY_BUFFER_BINDING: u32 = 0x8895;
-const VERTEX_ARRAY_BINDING: u32 = 0x85B5;
-
-/// Offsets below this are never a client array's address.
-const LOWEST_CLIENT_POINTER: usize = 0x1_0000;
-
 // SAFETY: each prototype is the one `<OpenGL/gl.h>` gives the name.
-static DRAW_ELEMENTS: Entry<unsafe extern "C" fn(u32, i32, u32, *const c_void)> =
-    unsafe { Entry::new(c"glDrawElements") };
-static GET_INTEGERV: Entry<unsafe extern "C" fn(u32, *mut i32)> =
-    unsafe { Entry::new(c"glGetIntegerv") };
 static FLUSH: Entry<unsafe extern "C" fn()> = unsafe { Entry::new(c"glFlush") };
 static FINISH: Entry<unsafe extern "C" fn()> = unsafe { Entry::new(c"glFinish") };
-
-/// Keep a malformed indexed draw from taking the host driver down with it.
-///
-/// Apple's GL treats `indices` as an offset whenever an element array buffer
-/// is bound; Mesa dereferences a small offset as a client pointer when none is.
-/// The diagnostic names the lost state instead of leaving a driver crash with
-/// no GL error.
-unsafe extern "C" fn draw_elements(mode: u32, count: i32, kind: u32, indices: *const c_void) {
-    let (Some(draw), Some(get)) = (DRAW_ELEMENTS.get(), GET_INTEGERV.get()) else {
-        return;
-    };
-    let (mut element, mut vao) = (0, 0);
-    // SAFETY: writable ints, one value each.
-    unsafe {
-        get(ELEMENT_ARRAY_BUFFER_BINDING, &mut element);
-        get(VERTEX_ARRAY_BINDING, &mut vao);
-    }
-    if element == 0 && (indices as usize) < LOWEST_CLIENT_POINTER {
-        eprintln!(
-            "rosemary: OpenGL: glDrawElements has VAO {vao}, no element-array buffer, and \
-             offset {:#x}; draw skipped",
-            indices as usize
-        );
-        return;
-    }
-    // SAFETY: the guest's call, passed on.
-    unsafe { draw(mode, count, kind, indices) };
-}
 
 /// The driver's spelling of a vertex array function: Apple's legacy contexts
 /// have the APPLE extension, other drivers the core or ARB functions.
@@ -104,6 +65,7 @@ unsafe extern "C" fn bind_vertex_array(array: u32) {
         // SAFETY: both spellings are `void (GLuint)`.
         let f: unsafe extern "C" fn(u32) = unsafe { std::mem::transmute(entry) };
         unsafe { f(array) };
+        crate::buffers::elements_unknown();
     }
 }
 
@@ -172,6 +134,7 @@ unsafe extern "C" fn delete_vertex_arrays(count: i32, arrays: *const u32) {
     // SAFETY: the guest's call, passed on. A name of another context's is
     // unused in this one, which GL ignores.
     unsafe { f(count, arrays) };
+    crate::buffers::elements_unknown();
 }
 
 #[cfg(target_os = "macos")]

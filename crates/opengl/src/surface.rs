@@ -420,6 +420,11 @@ fn current() -> Option<(usize, usize)> {
     Some((context as usize, group as usize))
 }
 
+/// The current context's share group, or 0 without a context.
+pub(crate) fn share_group() -> usize {
+    current().map_or(0, |(_, group)| group)
+}
+
 /// The texture bound to `target` in the current context, for a target a
 /// surface can be bound to.
 fn bound_texture(gl: &Gl, target: u32) -> Option<u32> {

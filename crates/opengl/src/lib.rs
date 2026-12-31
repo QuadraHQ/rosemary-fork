@@ -10,6 +10,7 @@
 //! same name, and reports Apple's version and extensions (see [`profile`]).
 //! [`HOST_FEATURES`] lifts both limits.
 
+mod buffers;
 pub mod cgl;
 mod driver;
 mod entry;
