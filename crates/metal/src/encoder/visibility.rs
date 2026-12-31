@@ -27,6 +27,27 @@ const RESULT_SIZE: u64 = 8;
 /// Invocations per workgroup of the summation; one per offset.
 const GROUP: u32 = 64;
 
+/// Every way later work may read or write a buffer, and the stages it does so
+/// in.
+const BUFFER_ACCESSES: vk::AccessFlags = vk::AccessFlags::from_raw(
+    vk::AccessFlags::SHADER_READ.as_raw()
+        | vk::AccessFlags::SHADER_WRITE.as_raw()
+        | vk::AccessFlags::UNIFORM_READ.as_raw()
+        | vk::AccessFlags::TRANSFER_READ.as_raw()
+        | vk::AccessFlags::TRANSFER_WRITE.as_raw()
+        | vk::AccessFlags::INDEX_READ.as_raw()
+        | vk::AccessFlags::VERTEX_ATTRIBUTE_READ.as_raw()
+        | vk::AccessFlags::INDIRECT_COMMAND_READ.as_raw(),
+);
+const BUFFER_STAGES: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
+    vk::PipelineStageFlags::DRAW_INDIRECT.as_raw()
+        | vk::PipelineStageFlags::VERTEX_INPUT.as_raw()
+        | vk::PipelineStageFlags::VERTEX_SHADER.as_raw()
+        | vk::PipelineStageFlags::FRAGMENT_SHADER.as_raw()
+        | vk::PipelineStageFlags::COMPUTE_SHADER.as_raw()
+        | vk::PipelineStageFlags::TRANSFER.as_raw(),
+);
+
 /// The buffer a render pass writes its visibility results to.
 #[derive(Clone, Copy)]
 pub(super) struct VisibilityTarget {
@@ -103,6 +124,33 @@ impl Occlusion {
             // SAFETY: the query began in this command buffer, in this pass.
             unsafe { device.cmd_end_query(command_buffer, segment.pool, segment.query) };
             self.segments.push(segment);
+        }
+    }
+
+    /// End the active query ahead of a break in its pass, answering what
+    /// [`Self::resume`] needs to go on counting after it.
+    pub(super) fn pause(
+        &mut self,
+        device: &ash::Device,
+        command_buffer: vk::CommandBuffer,
+    ) -> Option<(u64, vk::QueryControlFlags)> {
+        let counting = self.active.map(|(segment, flags)| (segment.offset, flags));
+        self.end(device, command_buffer);
+        counting
+    }
+
+    /// Go on counting in the pass's continuation, with another query for the
+    /// same offset, which the summation adds.
+    pub(super) fn resume(
+        &mut self,
+        gpu: &Gpu,
+        command_buffer: vk::CommandBuffer,
+        counting: Option<(u64, vk::QueryControlFlags)>,
+    ) {
+        if let Some((offset, flags)) = counting
+            && let Err(reason) = self.begin(gpu, command_buffer, offset, flags)
+        {
+            gpu::trace_once(format!("visibility results are not counted: {reason}"));
         }
     }
 
@@ -192,6 +240,10 @@ fn set_mode(encoder: &mut Encoder, mode: u64, offset: u64) {
         return gpu::trace(format!(
             "setVisibilityResultMode: offset {offset} is not a result in a {length}-byte buffer"
         ));
+    }
+    // A query must begin inside the pass, which may not have begun yet.
+    if !encoder.ensure_pass() {
+        return;
     }
     if let Err(reason) = command
         .occlusion
@@ -324,18 +376,21 @@ fn record_resolve(
             );
             at += count;
         }
-        let copied = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(vk::AccessFlags::SHADER_READ);
+        // The summation reads the results just copied, and writes a buffer
+        // any earlier work may have used.
+        let before = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
         device.cmd_pipeline_barrier(
             command_buffer,
-            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::ALL_COMMANDS,
             vk::PipelineStageFlags::COMPUTE_SHADER,
             vk::DependencyFlags::empty(),
-            &[copied],
+            &[before],
             &[],
             &[],
         );
+        count_barrier();
         // Each dispatch writes its own disjoint destinations, so they need
         // no barriers between them.
         for (set, plan_buffer, plan_offset, entries) in dispatches {
@@ -391,6 +446,20 @@ fn record_resolve(
             );
             device.cmd_dispatch(command_buffer, entries.div_ceil(GROUP), 1, 1);
         }
+        // Only the stages which can reach a buffer wait for the results.
+        let written = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(BUFFER_ACCESSES);
+        device.cmd_pipeline_barrier(
+            command_buffer,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            BUFFER_STAGES,
+            vk::DependencyFlags::empty(),
+            &[written],
+            &[],
+            &[],
+        );
+        count_barrier();
     }
     Ok(())
 }

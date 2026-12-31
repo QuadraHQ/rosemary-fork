@@ -17,7 +17,8 @@
 //! Only images are tracked. A pass or blit which writes anything else waits
 //! for all the work before it and ends with a full barrier, and so does every
 //! compute encoder, as do resources an argument buffer reaches
-//! (`-useResource:`) and fence waits, which name no image.
+//! (`-useResource:`) and fence waits, which name no image. Visibility results
+//! are ordered by the barriers around their summation instead.
 
 use super::*;
 
@@ -470,6 +471,9 @@ impl Encoder {
             if !must_flush {
                 return true;
             }
+            let counting = command
+                .occlusion
+                .pause(&command.gpu.device, command.command_buffer);
             end_pass(command.gpu, command.command_buffer);
             // What the pass drew so far is what its continuation loads.
             for &(image, aspect) in &self.attachments {
@@ -484,7 +488,12 @@ impl Encoder {
                 .target
                 .resume(command.gpu, command.command_buffer, lazy.area);
             match resumed {
-                Ok(()) => stats::count(Counter::PassSplits),
+                Ok(()) => {
+                    stats::count(Counter::PassSplits);
+                    command
+                        .occlusion
+                        .resume(command.gpu, command.command_buffer, counting);
+                }
                 Err(reason) => {
                     // Beginning the original pass again would clear what it
                     // drew, so the rest of the pass is dropped instead.
@@ -494,6 +503,7 @@ impl Encoder {
                     ));
                     self.lazy = None;
                     self.in_render_pass = false;
+                    visibility::resolve(self);
                     return false;
                 }
             }

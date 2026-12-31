@@ -34,6 +34,7 @@ mod short_fallback;
 mod source_constants;
 mod surfaces;
 mod texture_threads;
+mod uniform_buffers;
 mod viewports;
 
 fn device_for_tests() -> Id {
@@ -5118,6 +5119,43 @@ fn setting_the_same_visibility_result_again_keeps_the_query() {
     }
     assert_eq!(result_at(results, 0), 2 * COVERING_SIZE * COVERING_SIZE);
     assert_eq!(result_at(results, 1), 2 * COVERING_SIZE * COVERING_SIZE);
+}
+
+/// A texture bound while a query counts can split the pass. The draws on both
+/// sides of the split still count into the one result.
+#[test]
+fn a_visibility_result_counts_across_a_split_of_its_pass() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let fixture = SamplingDraw::new(device);
+    let red = fixture.filled(RED);
+    let (drawn, target) = (fixture.target(), fixture.target());
+    let results = results_buffer(device, 1, 0);
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let command = send(fixture.queue, "commandBuffer");
+        let clear = render_encoder(command, single_target_pass(drawn, LOAD_CLEAR, BLUE));
+        send_void(clear, "endEncoding");
+        let descriptor = single_target_pass(target, LOAD_CLEAR, RED);
+        send_with_object(descriptor, "setVisibilityResultBuffer:", results);
+        let pass = render_encoder(command, descriptor);
+        fixture.prepare(pass, red);
+        set_visibility_mode(pass, VISIBILITY_COUNTING, 0);
+        draw(pass, 3);
+        fixture.bind(pass, drawn);
+        draw(pass, 3);
+        assert_eq!(
+            crate::encoder::queries_taken(command),
+            2,
+            "one query on each side of the split"
+        );
+        send_void(pass, "endEncoding");
+        let pixels = fixture.read(command, &[target]);
+        assert_all(&pixels[0], BLUE_PIXEL, "the draw after the split");
+    }
+    assert_eq!(result_at(results, 0), 2 * HAZARD_SIZE * HAZARD_SIZE);
 }
 
 /// `MTLVisibilityResultTypeAccumulate` adds to the count already in the
