@@ -376,6 +376,11 @@ impl Gpu {
         // SAFETY: a well-formed allocation on this live device, dedicated to
         // an image of its own.
         let memory = unsafe { self.device.allocate_memory(&info, None) }
+            .or_else(|error| match crate::memory_release::finish() {
+                // SAFETY: as above.
+                true => unsafe { self.device.allocate_memory(&info, None) },
+                false => Err(error),
+            })
             .map_err(|error| format!("vkAllocateMemory failed with {error:?}"))?;
         let memory = Guard::new(memory, |memory| {
             // SAFETY: memory of this device's, bound to nothing which survives.
@@ -821,9 +826,11 @@ impl Gpu {
         unsafe {
             self.device.destroy_image_view(image.view, None);
             self.device.destroy_image(image.image, None);
-            if let Some(memory) = image.memory {
-                self.device.free_memory(memory, None);
-            }
+        }
+        if let Some(memory) = image.memory {
+            let device = self.device.clone();
+            // SAFETY: the only image bound to it was destroyed above.
+            crate::memory_release::later(move || unsafe { device.free_memory(memory, None) });
         }
         if let Some((memory_type, allocation)) = image.heap
             && let Some(heap) = self.private_images[memory_type as usize].get()

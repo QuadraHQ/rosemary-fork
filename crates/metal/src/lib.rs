@@ -14,6 +14,7 @@ mod gpu;
 mod hash;
 mod heap;
 mod library;
+mod memory_release;
 #[cfg(target_os = "macos")]
 mod native;
 mod object;

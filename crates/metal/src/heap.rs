@@ -199,14 +199,16 @@ impl Heap {
     ///
     /// No live buffer may be bound into `memory`.
     unsafe fn release_memory(&self, device: &Device, memory: vk::DeviceMemory) {
-        // SAFETY: the caller guarantees the memory is idle; it is mapped
-        // exactly when the heap maps its blocks.
-        unsafe {
-            if self.mapped {
+        let (device, mapped) = (device.clone(), self.mapped);
+        // SAFETY: the caller guarantees the memory is idle, and the heap has
+        // forgotten it; it is mapped exactly when the heap maps its blocks.
+        // The device outlives the thread: a `Gpu` is never destroyed.
+        crate::memory_release::later(move || unsafe {
+            if mapped {
                 device.unmap_memory(memory);
             }
             device.free_memory(memory, None);
-        }
+        });
     }
 
     fn block(&self, device: &Device, size: u64) -> Result<Block, String> {
@@ -215,6 +217,11 @@ impl Heap {
             .memory_type_index(self.memory_type);
         // SAFETY: a well-formed allocation on this live device.
         let memory = unsafe { device.allocate_memory(&info, None) }
+            .or_else(|error| match crate::memory_release::finish() {
+                // SAFETY: as above.
+                true => unsafe { device.allocate_memory(&info, None) },
+                false => Err(error),
+            })
             .map_err(|error| format!("vkAllocateMemory of {size} bytes failed with {error:?}"))?;
         if !self.mapped {
             return Ok(Block {
