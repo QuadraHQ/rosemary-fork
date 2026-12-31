@@ -504,6 +504,10 @@ fn query_target(
         target.storage_push_constant8 = v12.storage_push_constant8 == vk::TRUE;
         target.shader_float16 = v12.shader_float16 == vk::TRUE;
         target.shader_int8 = v12.shader_int8 == vk::TRUE;
+        target.uniform_buffers = std::env::var("ROSEMARY_METAL_UNIFORM_BUFFERS").as_deref()
+            == Ok("1")
+            && v12.scalar_block_layout == vk::TRUE
+            && limits_admit_uniform_buffers(&properties.limits);
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
         let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
         // SAFETY: driver properties are core in Vulkan 1.2; the chain lives here.
@@ -570,6 +574,17 @@ fn query_target(
     target
 }
 
+/// Whether a uniform buffer can hold every structure the translator would
+/// declare as one, and a pipeline as many as Metal has buffer indices.
+fn limits_admit_uniform_buffers(limits: &vk::PhysicalDeviceLimits) -> bool {
+    /// Metal's buffer argument table, which the graphics stages each have.
+    const BUFFERS_PER_STAGE: u32 = 31;
+    const GRAPHICS_STAGES: u32 = 2;
+    limits.max_uniform_buffer_range >= metal_translate::MAX_UNIFORM_SIZE
+        && limits.max_per_stage_descriptor_uniform_buffers >= BUFFERS_PER_STAGE
+        && limits.max_descriptor_set_uniform_buffers >= BUFFERS_PER_STAGE * GRAPHICS_STAGES
+}
+
 fn target_profile(version: (u8, u8)) -> metal_translate::TargetProfile {
     let spirv_version = match version {
         (major, minor) if major > 1 || minor >= 3 => (1, 6),
@@ -611,6 +626,7 @@ fn target_profile(version: (u8, u8)) -> metal_translate::TargetProfile {
         variable_pointers_storage_buffer: false,
         variable_pointers: false,
         fmix_is_metal_mix: false,
+        uniform_buffers: false,
     }
 }
 

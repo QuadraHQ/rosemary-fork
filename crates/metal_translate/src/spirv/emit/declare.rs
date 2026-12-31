@@ -27,17 +27,21 @@ impl Emitter {
                 .parameters
                 .get(resource.argument as usize)
                 .ok_or_else(|| emission("resource refers to a missing function parameter"))?;
+            let mut uniform_size = None;
             let (variable, storage_class) = match (&resource.kind, &parameter.ty) {
                 (ResourceKind::Buffer, Type::Pointer { pointee, .. }) => {
-                    let (_block_type, pointer_type) = self.buffer_type(pointee)?;
+                    if let Some(size) = self.uniform_size(function, resource, pointee) {
+                        uniform_size = Some(size);
+                        self.uniform_parameters.insert(parameter.value);
+                    }
+                    let storage = self.parameter_storage(parameter.value);
+                    let pointer_type = match storage {
+                        StorageClass::Uniform => self.uniform_type(pointee)?,
+                        _ => self.buffer_type(pointee)?.1,
+                    };
                     (
-                        self.builder.variable(
-                            pointer_type,
-                            None,
-                            StorageClass::StorageBuffer,
-                            None,
-                        ),
-                        StorageClass::StorageBuffer,
+                        self.builder.variable(pointer_type, None, storage, None),
+                        storage,
                     )
                 }
                 (ResourceKind::Texture, resource @ Type::Texture(_))
@@ -121,6 +125,7 @@ impl Emitter {
                 cube_faces: false,
                 inline_sampler: resource.inline_sampler,
                 argument_offset: resource.argument_offset,
+                uniform_size,
             });
             let Some(faces) = read_cube_faces(function, parameter) else {
                 continue;
@@ -585,9 +590,8 @@ impl Emitter {
                 return Err(emission("resource parameter is not a pointer"));
             };
             let pointee_id = self.type_id(pointee)?;
-            let pointer_type =
-                self.builder
-                    .type_pointer(None, StorageClass::StorageBuffer, pointee_id);
+            let storage = self.parameter_storage(parameter.value);
+            let pointer_type = self.builder.type_pointer(None, storage, pointee_id);
             self.builder
                 .access_chain(
                     pointer_type,

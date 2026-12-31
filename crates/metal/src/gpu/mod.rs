@@ -165,6 +165,9 @@ pub struct Gpu {
     /// (`VK_EXT_memory_budget`).
     memory_budget: bool,
     pub(crate) max_viewports: u32,
+    /// Where a `-setBytes:` copy may start for the uniform descriptors the
+    /// translator emits, or 1 where it emits none.
+    pub(crate) uniform_alignment: u64,
     /// One layout per distinct set of Metal binding indices, so pipelines
     /// sharing a resource shape share a layout.
     layouts: Mutex<DescriptorLayouts>,
@@ -436,6 +439,7 @@ fn create_device(
         storage_push_constant8: target.storage_push_constant8.into(),
         shader_float16: target.shader_float16.into(),
         shader_int8: target.shader_int8.into(),
+        scalar_block_layout: target.uniform_buffers.into(),
         shader_output_viewport_index: target.shader_output_viewport_index.into(),
         sampler_mirror_clamp_to_edge: capabilities.sampler_mirror_clamp_to_edge.into(),
         host_query_reset: capabilities.host_query_reset.into(),
@@ -1057,6 +1061,10 @@ impl Gpu {
             occlusion_pools: Mutex::new(Vec::new()),
             occlusion_precise: features.occlusion_query_precise == vk::TRUE,
             alpha_to_one: features.alpha_to_one == vk::TRUE,
+            uniform_alignment: match target.uniform_buffers {
+                true => properties.limits.min_uniform_buffer_offset_alignment,
+                false => 1,
+            },
             max_viewports: if features.multi_viewport == vk::TRUE {
                 properties.limits.max_viewports
             } else {

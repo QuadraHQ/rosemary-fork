@@ -774,6 +774,26 @@ impl CommandBuffer {
         body.device_range(offset, length)
     }
 
+    /// Where the device reads `offset..offset + length` of `source` at an
+    /// offset a uniform descriptor may start at. The bytes are copied there
+    /// as the work begins, once the guest's writes are all in.
+    ///
+    /// FIXME (ACCURACY): what this command buffer itself writes to them
+    /// before the read is missed, as is what the CPU writes while it waits
+    /// for an event.
+    fn aligned_copy(&mut self, source: Id, offset: u64, length: u64) -> Option<(vk::Buffer, u64)> {
+        let (buffer, at, target) = self.arena.reserve_snapshot(self.gpu, length)?;
+        self.snapshots.push(Snapshot {
+            source,
+            offset,
+            length,
+            target,
+            buffer,
+            at,
+        });
+        Some((buffer, at))
+    }
+
     /// Whether any batch recorded so far, or the one recording, waits for an
     /// event.
     fn waits_for_event(&self) -> bool {
@@ -795,11 +815,12 @@ impl UploadArena {
     /// Set aside `length` bytes of the upload chunks for the device to write,
     /// answering where they are and the mapping of their first byte.
     pub fn reserve(&mut self, gpu: &Gpu, length: u64) -> Option<(vk::Buffer, u64, *mut u8)> {
-        // Every upload is read through a storage descriptor, a vertex or
-        // index binding, or a copy; none is a uniform buffer.
+        // An upload is read through a storage or uniform descriptor, a vertex
+        // or index binding, or a copy.
         let alignment = gpu
             .limits
             .min_storage_buffer_offset_alignment
+            .max(gpu.uniform_alignment)
             .max(UPLOAD_ALIGNMENT);
         let offset = self.used.next_multiple_of(alignment);
         let offset = match self.chunks.last() {
@@ -863,7 +884,8 @@ impl UploadArena {
     }
 }
 
-/// Bytes a blit reads from host pages, copied into upload memory at commit.
+/// Bytes a blit or a uniform descriptor reads, copied into upload memory by
+/// the CPU at commit or by the device as the work begins.
 struct Snapshot {
     /// The `MTLBuffer`, retained by the command buffer with the copy.
     source: Id,

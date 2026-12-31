@@ -6,6 +6,7 @@ mod intern;
 mod memory;
 mod sync;
 mod texture;
+mod uniform;
 
 use std::collections::HashSet;
 
@@ -34,6 +35,8 @@ pub(super) struct Emitter {
     pub(super) buffer_types: HashMap<Type, (u32, u32)>,
     pub(super) interface: Vec<u32>,
     pub(super) parameter_pointers: HashMap<ValueId, u32>,
+    /// The buffer parameters declared as uniform buffers.
+    pub(super) uniform_parameters: HashSet<ValueId>,
     /// The descriptor variable of each sampled cube texture's faces, for the
     /// ones whose texels are read, and the id they are loaded under.
     pub(super) cube_faces: HashMap<ValueId, (u32, u32)>,
@@ -100,6 +103,7 @@ impl Emitter {
             buffer_types: HashMap::new(),
             interface: Vec::new(),
             parameter_pointers: HashMap::new(),
+            uniform_parameters: HashSet::new(),
             cube_faces: HashMap::new(),
             globals: HashMap::new(),
             pointer_storage: HashMap::new(),
@@ -333,7 +337,7 @@ impl Emitter {
         self.variable_pointer(storage, what)?;
         self.pointer_storage.insert(result, storage);
         let pointee = match storage {
-            StorageClass::StorageBuffer => self.type_id(pointee)?,
+            StorageClass::StorageBuffer | StorageClass::Uniform => self.type_id(pointee)?,
             _ => self.unlaid_type_id(pointee)?,
         };
         Ok(self.builder.type_pointer(None, storage, pointee))
@@ -350,7 +354,7 @@ impl Emitter {
                 .map(|(_, storage)| *storage)
                 .ok_or_else(|| emission("pointer value refers to a missing global variable")),
             Operand::Value(value) if self.parameter_pointers.contains_key(value) => {
-                Ok(StorageClass::StorageBuffer)
+                Ok(self.parameter_storage(*value))
             }
             Operand::Value(value) => self.pointer_storage.get(value).copied().ok_or_else(|| {
                 emission("pointer value's Vulkan storage class has not been established")
@@ -627,7 +631,7 @@ impl Emitter {
                 if let Some(variable) = self.parameter_pointers.get(value).copied() {
                     // A buffer resource is a block with the buffer as its one
                     // member, so every chain into it starts with that member.
-                    return Ok((variable, StorageClass::StorageBuffer, true));
+                    return Ok((variable, self.parameter_storage(*value), true));
                 }
                 let storage =
                     self.pointer_storage.get(value).copied().ok_or_else(|| {

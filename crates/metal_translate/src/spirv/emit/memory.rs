@@ -66,7 +66,7 @@ impl Emitter {
                     return Err(emission("element address result is not a pointer"));
                 };
                 let pointee = match storage {
-                    StorageClass::StorageBuffer => self.type_id(pointee)?,
+                    StorageClass::StorageBuffer | StorageClass::Uniform => self.type_id(pointee)?,
                     _ => self.unlaid_type_id(pointee)?,
                 };
                 let pointer_type = self.builder.type_pointer(None, storage, pointee);
@@ -89,7 +89,7 @@ impl Emitter {
                     return Err(emission("buffer address result is not a pointer"));
                 };
                 let pointee = match storage {
-                    StorageClass::StorageBuffer => self.type_id(pointee)?,
+                    StorageClass::StorageBuffer | StorageClass::Uniform => self.type_id(pointee)?,
                     _ => self.unlaid_type_id(pointee)?,
                 };
                 let ty = self.builder.type_pointer(None, storage, pointee);
@@ -127,7 +127,7 @@ impl Emitter {
                     return Err(emission("field address result is not a pointer"));
                 };
                 let pointee = match storage {
-                    StorageClass::StorageBuffer => self.type_id(pointee)?,
+                    StorageClass::StorageBuffer | StorageClass::Uniform => self.type_id(pointee)?,
                     _ => self.unlaid_type_id(pointee)?,
                 };
                 let pointer_type = self.builder.type_pointer(None, storage, pointee);

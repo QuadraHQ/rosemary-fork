@@ -159,6 +159,9 @@ pub(super) fn destroy_variants(gpu: &Gpu, variants: impl IntoIterator<Item = vk:
 
 pub(crate) fn descriptor_type(binding: &ResourceBinding) -> Option<vk::DescriptorType> {
     match binding.kind {
+        ResourceKind::Buffer if binding.uniform_size.is_some() => {
+            Some(vk::DescriptorType::UNIFORM_BUFFER)
+        }
         ResourceKind::Buffer => Some(vk::DescriptorType::STORAGE_BUFFER),
         ResourceKind::Texture => Some(match (binding.texel_buffer, binding.sampled) {
             (true, true) => vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
@@ -211,6 +214,7 @@ pub(crate) fn layouts_for(gpu: &Gpu, resources: &[&[ResourceBinding]]) -> Result
         false => dynamic_bindings(
             &mut per_set[BUFFER_SET],
             gpu.limits.max_descriptor_set_storage_buffers_dynamic as usize,
+            gpu.limits.max_descriptor_set_uniform_buffers_dynamic as usize,
         ),
     };
     let mut sets = [vk::DescriptorSetLayout::null(); SETS];
@@ -231,29 +235,47 @@ pub(crate) fn layouts_for(gpu: &Gpu, resources: &[&[ResourceBinding]]) -> Result
     })
 }
 
-/// Make the buffer set's storage buffers dynamic, as many as `limit` allows,
-/// lowest binding first, and answer which.
+/// Make the buffer set's buffers dynamic, as many of each kind as its limit
+/// allows, lowest binding first, and answer which.
 ///
 /// A `-setBytes:` copy lands at a new offset of an upload chunk on every
 /// call, so a set holding it is a fresh allocation and write on every draw.
 /// As a dynamic buffer the descriptor names the chunk, which stays the same,
 /// and the offset is handed over when the set is bound. A pushed set needs
 /// none of this - pushing is the write - and cannot hold dynamic descriptors.
-fn dynamic_bindings(bindings: &mut [(u32, vk::DescriptorType)], limit: usize) -> Vec<u32> {
-    let mut dynamic = bindings
-        .iter()
-        .filter(|(_, kind)| *kind == vk::DescriptorType::STORAGE_BUFFER)
-        .map(|(binding, _)| *binding)
-        .collect::<Vec<_>>();
+fn dynamic_bindings(
+    bindings: &mut [(u32, vk::DescriptorType)],
+    storage_limit: usize,
+    uniform_limit: usize,
+) -> Vec<u32> {
+    let lowest = |wanted: vk::DescriptorType, limit: usize| {
+        let mut found = bindings
+            .iter()
+            .filter(|(_, kind)| *kind == wanted)
+            .map(|(binding, _)| *binding)
+            .collect::<Vec<_>>();
+        found.sort_unstable();
+        found.dedup();
+        found.truncate(limit);
+        found
+    };
+    let mut dynamic = lowest(vk::DescriptorType::STORAGE_BUFFER, storage_limit);
+    dynamic.extend(lowest(vk::DescriptorType::UNIFORM_BUFFER, uniform_limit));
     dynamic.sort_unstable();
-    dynamic.dedup();
-    dynamic.truncate(limit);
     for (binding, kind) in bindings {
         if dynamic.binary_search(binding).is_ok() {
-            *kind = vk::DescriptorType::STORAGE_BUFFER_DYNAMIC;
+            *kind = dynamic_type(*kind);
         }
     }
     dynamic
+}
+
+/// The dynamic form of a buffer's descriptor type.
+fn dynamic_type(kind: vk::DescriptorType) -> vk::DescriptorType {
+    match kind {
+        vk::DescriptorType::UNIFORM_BUFFER => vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
+        _ => vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
+    }
 }
 
 /// The descriptor type one binding has under `layouts`.
@@ -265,7 +287,7 @@ pub(crate) fn binding_type(
     let dynamic = binding.descriptor_set as usize == BUFFER_SET
         && layouts.dynamic.binary_search(&binding.binding).is_ok();
     Some(match dynamic {
-        true => vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
+        true => dynamic_type(kind),
         false => kind,
     })
 }
@@ -638,6 +660,7 @@ mod tests {
             cube_faces: false,
             inline_sampler: None,
             argument_offset: None,
+            uniform_size: None,
         }
     }
 
@@ -689,12 +712,29 @@ mod tests {
         let buffer = vk::DescriptorType::STORAGE_BUFFER;
         let dynamic = vk::DescriptorType::STORAGE_BUFFER_DYNAMIC;
         let mut bindings = vec![(5, buffer), (1, buffer), (3, buffer), (1, buffer)];
-        assert_eq!(dynamic_bindings(&mut bindings, 2), [1, 3]);
+        assert_eq!(dynamic_bindings(&mut bindings, 2, 0), [1, 3]);
         assert_eq!(
             bindings,
             [(5, buffer), (1, dynamic), (3, dynamic), (1, dynamic)]
         );
-        assert!(dynamic_bindings(&mut [(0, buffer)], 0).is_empty());
+        assert!(dynamic_bindings(&mut [(0, buffer)], 0, 0).is_empty());
+    }
+
+    #[test]
+    fn uniform_and_storage_bindings_become_dynamic_up_to_their_own_limits() {
+        let storage = vk::DescriptorType::STORAGE_BUFFER;
+        let uniform = vk::DescriptorType::UNIFORM_BUFFER;
+        let mut bindings = vec![(4, uniform), (2, storage), (0, uniform), (3, storage)];
+        assert_eq!(dynamic_bindings(&mut bindings, 1, 1), [0, 2]);
+        assert_eq!(
+            bindings,
+            [
+                (4, uniform),
+                (2, vk::DescriptorType::STORAGE_BUFFER_DYNAMIC),
+                (0, vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC),
+                (3, storage),
+            ]
+        );
     }
 
     #[test]

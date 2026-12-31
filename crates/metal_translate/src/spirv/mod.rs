@@ -78,7 +78,15 @@ pub struct TargetProfile {
     /// The driver compiles SPIR-V to Metal Shading Language (MoltenVK), so
     /// GLSL's `FMix` becomes Metal's own `mix`.
     pub fmix_is_metal_mix: bool,
+    /// Declare a `constant` structure the shader only reads fields of as a
+    /// uniform buffer rather than a storage buffer, which some GPUs read
+    /// faster. Needs `scalarBlockLayout`, since Metal's layout is not std140,
+    /// and `maxUniformBufferRange` of [`MAX_UNIFORM_SIZE`].
+    pub uniform_buffers: bool,
 }
+
+/// The largest structure declared as a uniform buffer.
+pub const MAX_UNIFORM_SIZE: u32 = 64 * 1024;
 
 impl TargetProfile {
     pub fn vulkan_1_3() -> Self {
@@ -117,6 +125,7 @@ impl TargetProfile {
             variable_pointers_storage_buffer: false,
             variable_pointers: false,
             fmix_is_metal_mix: false,
+            uniform_buffers: false,
         }
     }
 
@@ -243,6 +252,8 @@ pub struct ResourceBinding {
     pub inline_sampler: Option<crate::ir::InlineSampler>,
     /// Byte offset of an indirect resource in the Metal buffer at this index.
     pub argument_offset: Option<u32>,
+    /// The structure's size for a buffer declared as a uniform one.
+    pub uniform_size: Option<u32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

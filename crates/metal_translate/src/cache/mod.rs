@@ -410,6 +410,7 @@ fn encode_target(target: &TargetProfile) -> Vec<u8> {
         variable_pointers_storage_buffer,
         variable_pointers,
         fmix_is_metal_mix,
+        uniform_buffers,
     } = target;
 
     let mut bytes = Vec::with_capacity(16);
@@ -448,6 +449,7 @@ fn encode_target(target: &TargetProfile) -> Vec<u8> {
         variable_pointers_storage_buffer,
         variable_pointers,
         fmix_is_metal_mix,
+        uniform_buffers,
     ] {
         bytes.push(u8::from(*flag));
     }

@@ -267,7 +267,7 @@ fn carry_modified(handle: &mut CommandHandle) -> Vec<Carried> {
     carried
 }
 
-/// Fill the upload memory of every snapshotted blit source. Where the device
+/// Fill the upload memory of every snapshot. Where the device
 /// may have written the source since the copy was encoded, or an event wait
 /// queued since may hold this work until the CPU writes more, the device
 /// copies the bytes instead, in the command buffer this returns.
@@ -287,13 +287,13 @@ fn resolve_snapshots(
     for snapshot in snapshots {
         // SAFETY: the command buffer retained the buffer with the copy.
         let source = unsafe { object::body_ref::<Buffer>(snapshot.source) };
-        let pages = source
+        let unshared = source
             .host_pages()
-            .expect("only host pages are snapshotted");
-        if behind_event || pages.imported() {
+            .filter(|pages| !behind_event && !pages.imported());
+        let Some(pages) = unshared.filter(|_| source.device_copy().is_none()) else {
             on_device.push(snapshot);
             continue;
-        }
+        };
         // SAFETY: the range was checked against the buffer when the copy was
         // encoded, and the reservation holds `length` bytes.
         unsafe {
@@ -332,7 +332,8 @@ fn resolve_snapshots(
         unsafe { gpu.device.free_command_buffers(command.pool, &[prelude]) };
         return None;
     }
-    if !carried.is_empty() {
+    let carries = !carried.is_empty();
+    if carries {
         // Earlier work may still read or write the device copies.
         let before = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
@@ -360,6 +361,24 @@ fn resolve_snapshots(
         unsafe {
             gpu.device
                 .cmd_copy_buffer(prelude, carried.from, carried.to, &[region])
+        };
+    }
+    if carries && !on_device.is_empty() {
+        // A snapshot may read a device copy the guest's bytes just went to.
+        let carried = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+        // SAFETY: recording into the prelude.
+        unsafe {
+            gpu.device.cmd_pipeline_barrier(
+                prelude,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[carried],
+                &[],
+                &[],
+            )
         };
     }
     for snapshot in on_device {

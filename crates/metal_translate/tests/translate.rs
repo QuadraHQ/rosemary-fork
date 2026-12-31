@@ -3594,3 +3594,87 @@ fn an_index_computed_in_64_bits_still_needs_shader_int64() {
     let error = emit_wide_index(sum, false).unwrap_err();
     assert!(error.to_string().contains("Int64"));
 }
+
+/// The descriptor's structure size for each buffer of a one-function library.
+fn uniform_sizes(source: &str, target: &TargetProfile) -> Vec<Option<u32>> {
+    let library = translate_msl(source, target).expect("a translated library");
+    library.entries[0]
+        .resources
+        .iter()
+        .filter(|resource| resource.kind == ResourceKind::Buffer)
+        .map(|resource| resource.uniform_size)
+        .collect()
+}
+
+#[test]
+fn constant_structures_become_uniform_buffers_only_where_asked() {
+    let source = "struct Globals { float4x4 view; float3 eye; float fog; float4 lights[8]; };
+        fragment float4 probe(constant Globals& globals [[buffer(0)]],
+                              float4 position [[position]]) {
+            int index = int(position.x) & 7;
+            return globals.view * float4(globals.eye, globals.fog) + globals.lights[index];
+        }";
+    let storage = TargetProfile::vulkan_1_3();
+    let uniform = TargetProfile {
+        uniform_buffers: true,
+        ..storage.clone()
+    };
+    assert_eq!(uniform_sizes(source, &storage), [None]);
+    // A float3 takes 16 bytes, so `fog` starts at 80 and `lights` at 96.
+    assert_eq!(uniform_sizes(source, &uniform), [Some(224)]);
+
+    let library = translate_msl(source, &uniform).unwrap();
+    let module = rspirv::dr::load_words(&library.entries[0].words).expect("valid SPIR-V");
+    let classes: Vec<_> = module
+        .types_global_values
+        .iter()
+        .filter(|instruction| instruction.class.opcode == Op::Variable)
+        .map(|instruction| instruction.operands[0].unwrap_storage_class())
+        .collect();
+    assert!(classes.contains(&rspirv::spirv::StorageClass::Uniform));
+    assert!(!classes.contains(&rspirv::spirv::StorageClass::StorageBuffer));
+}
+
+#[test]
+fn buffers_a_uniform_one_cannot_hold_stay_storage_buffers() {
+    let uniform = TargetProfile {
+        uniform_buffers: true,
+        ..TargetProfile::vulkan_1_3()
+    };
+    for (what, parameter, value) in [
+        (
+            "an element the shader steps to",
+            "constant Row* rows [[buffer(0)]]",
+            "rows[int(position.x)].value",
+        ),
+        (
+            "a second element",
+            "constant Row* rows [[buffer(0)]]",
+            "rows[1].value",
+        ),
+        (
+            "a plain vector",
+            "constant float4* rows [[buffer(0)]]",
+            "rows[0]",
+        ),
+        (
+            "device memory",
+            "const device Row& row [[buffer(0)]]",
+            "row.value",
+        ),
+        (
+            "more than a uniform buffer's range",
+            "constant Large& large [[buffer(0)]]",
+            "large.rows[int(position.x)].value",
+        ),
+    ] {
+        let source = format!(
+            "struct Row {{ float4 value; }};
+            struct Large {{ Row rows[4097]; }};
+            fragment float4 probe({parameter}, float4 position [[position]]) {{
+                return {value};
+            }}"
+        );
+        assert_eq!(uniform_sizes(&source, &uniform), [None], "{what}");
+    }
+}
