@@ -520,7 +520,7 @@ impl CommandHandle {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn push(&mut self, command: Id, op: Op) {
         self.ops.push(op);
         if self.ops.len() >= CHUNK_OPS {
@@ -623,6 +623,9 @@ impl Bound {
 pub(crate) struct EncoderHandle {
     /// Retained: an encoder uses its command buffer for as long as it lives.
     command: Id,
+    /// The command buffer's guest half. Stable for as long as `command` is
+    /// retained, and reached on every recorded call.
+    command_handle: *mut CommandHandle,
     /// The encoder itself where this command buffer records on the guest's
     /// thread; otherwise the recorder has it.
     here: Option<Box<Encoder>>,
@@ -643,6 +646,7 @@ impl EncoderHandle {
     pub fn vend(command: Id, begin: Op) -> Id {
         // SAFETY: a command buffer of this crate's, called by the guest.
         let handle = unsafe { CommandHandle::of(command) };
+        let command_handle = &raw mut *handle;
         let here = if handle.deferred {
             handle.push(command, begin);
             None
@@ -654,6 +658,7 @@ impl EncoderHandle {
         objc::arc::autorelease(object::make_with(c"RosemaryMTLCommandEncoder", move || {
             EncoderHandle {
                 command: objc::arc::retain(command),
+                command_handle,
                 here,
                 bound: Bound::NOTHING,
             }
@@ -666,14 +671,14 @@ impl EncoderHandle {
     }
 
     pub fn keep(&mut self, object: Id) {
-        // SAFETY: the command buffer this encoder retains.
-        unsafe { CommandHandle::of(self.command) }.keep(object);
+        // SAFETY: the encoder retains its command buffer.
+        unsafe { &mut *self.command_handle }.keep(object);
     }
 
     /// Copy `bytes` into upload memory which lives until the work completes.
     pub fn upload(&mut self, bytes: &[u8]) -> Option<(vk::Buffer, u64)> {
         // SAFETY: as above.
-        let handle = unsafe { CommandHandle::of(self.command) };
+        let handle = unsafe { &mut *self.command_handle };
         let (buffer, offset, contents) = handle.arena.reserve(handle.gpu, bytes.len() as u64)?;
         // SAFETY: `reserve` handed out these `bytes.len()` mapped bytes once.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), contents, bytes.len()) };
@@ -682,15 +687,16 @@ impl EncoderHandle {
 
     pub fn gpu(&self) -> &'static Gpu {
         // SAFETY: as above.
-        unsafe { CommandHandle::of(self.command) }.gpu
+        unsafe { &*self.command_handle }.gpu
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn emit(&mut self, op: Op) {
         match &mut self.here {
             Some(encoder) => op.run(encoder),
-            // SAFETY: as above.
-            None => unsafe { CommandHandle::of(self.command) }.push(self.command, op),
+            // SAFETY: the encoder retains its command buffer, and the guest
+            // half is live until the command buffer is released.
+            None => unsafe { &mut *self.command_handle }.push(self.command, op),
         }
     }
 
@@ -705,7 +711,7 @@ impl EncoderHandle {
         self.emit(Op::End);
         if self.here.is_none() {
             // SAFETY: as above.
-            unsafe { CommandHandle::of(self.command) }.hand_over(self.command);
+            unsafe { &mut *self.command_handle }.hand_over(self.command);
         }
     }
 
