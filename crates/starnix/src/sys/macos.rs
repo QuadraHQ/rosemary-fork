@@ -1,5 +1,6 @@
 //! macOS: `libproc`, `sysctl` and the Mach host statistics.
 
+pub mod files;
 pub mod sandbox;
 pub mod signal;
 
@@ -131,7 +132,7 @@ use super::sysctl;
 use crate::process::{
     Audit, Descriptor, DescriptorKind, Footprint, Identity, Process, Region, State, Thread, Usage,
 };
-use crate::socket::{InternetSocket, Peer, TcpState};
+use crate::socket::{InternetSocket, Peer, TcpState, UnixSocket};
 use crate::system::{CpuTicks, Memory, Swap, page_size};
 
 /// `<sys/proc_info.h>` flavours the `libc` crate does not name.
@@ -355,6 +356,23 @@ const SM_SHARED: u32 = 4;
 const SM_TRUESHARED: u32 = 5;
 const SM_SHARED_ALIASED: u32 = 7;
 
+impl RegionInfo {
+    fn region(&self) -> Region {
+        Region {
+            start: self.address,
+            end: self.address + self.size,
+            read: self.protection & 1 != 0,
+            write: self.protection & 2 != 0,
+            execute: self.protection & 4 != 0,
+            shared: matches!(
+                self.share_mode,
+                SM_SHARED | SM_TRUESHARED | SM_SHARED_ALIASED
+            ),
+            offset: self.offset,
+        }
+    }
+}
+
 /// `pid`'s mappings, walked one `PROC_PIDREGIONINFO` at a time.
 fn regions_of(pid: i32) -> Vec<Region> {
     let mut regions = Vec::new();
@@ -363,19 +381,7 @@ fn regions_of(pid: i32) -> Vec<Region> {
         if info.size == 0 {
             break;
         }
-        let shared = matches!(
-            info.share_mode,
-            SM_SHARED | SM_TRUESHARED | SM_SHARED_ALIASED
-        );
-        regions.push(Region {
-            start: info.address,
-            end: info.address + info.size,
-            read: info.protection & 1 != 0,
-            write: info.protection & 2 != 0,
-            execute: info.protection & 4 != 0,
-            shared,
-            offset: info.offset,
-        });
+        regions.push(info.region());
         address = info.address + info.size;
     }
     regions
@@ -599,13 +605,27 @@ const _: () = {
     assert!(size_of::<SocketFdInfo>() == 792);
 };
 
-/// `PROC_PIDFDSOCKETINFO`, `SOCKINFO_IN`, `SOCKINFO_TCP` and `INI_IPV4`.
+/// `PROC_PIDFDSOCKETINFO`, `SOCKINFO_*` and `INI_IPV4`.
 const PROC_PIDFDSOCKETINFO: c_int = 3;
 const SOCKINFO_IN: c_int = 1;
 const SOCKINFO_TCP: c_int = 2;
+const SOCKINFO_UN: c_int = 3;
 const INI_IPV4: u8 = 1;
 
-pub fn internet_socket(pid: i32, fd: c_int) -> Option<InternetSocket> {
+/// `struct un_sockinfo`: each address is a `sockaddr_un` in `SOCK_MAXADDRLEN`
+/// bytes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UnSockInfo {
+    peer_socket: u64,
+    peer_pcb: u64,
+    address: [u8; 255],
+    peer_address: [u8; 255],
+}
+
+const _: () = assert!(size_of::<UnSockInfo>() == size_of::<TcpSockInfo>() + 51 * 8);
+
+fn socket_info(pid: i32, fd: c_int) -> Option<SocketFdInfo> {
     // SAFETY: plain data, valid when zeroed.
     let mut info: SocketFdInfo = unsafe { std::mem::zeroed() };
     let size = size_of::<SocketFdInfo>() as c_int;
@@ -613,9 +633,40 @@ pub fn internet_socket(pid: i32, fd: c_int) -> Option<InternetSocket> {
     let got = unsafe {
         libc::proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, (&raw mut info).cast(), size)
     };
-    if got != size {
+    (got == size).then_some(info)
+}
+
+pub fn unix_socket(pid: i32, fd: c_int) -> Option<UnixSocket> {
+    /// `sun_len` and `sun_family`, before the path.
+    const SUN_PATH: usize = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    let info = socket_info(pid, fd)?;
+    if info.info != SOCKINFO_UN {
         return None;
     }
+    // SAFETY: the kernel says the union holds its Unix-domain member, which
+    // is as large as the two fields read here.
+    let un = unsafe {
+        (&raw const info)
+            .byte_add(std::mem::offset_of!(SocketFdInfo, tcp))
+            .cast::<UnSockInfo>()
+            .read_unaligned()
+    };
+    let path = |address: [u8; 255]| {
+        let path = &address[SUN_PATH..];
+        let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+        path[..end].to_vec()
+    };
+    Some(UnixSocket {
+        kind: info.kind,
+        handle: info.pcb,
+        path: path(un.address),
+        peer: un.peer_pcb,
+        peer_path: path(un.peer_address),
+    })
+}
+
+pub fn internet_socket(pid: i32, fd: c_int) -> Option<InternetSocket> {
+    let info = socket_info(pid, fd)?;
     let tcp = match info.info {
         SOCKINFO_IN => None,
         // `TSI_S_*`.
@@ -650,6 +701,7 @@ pub fn internet_socket(pid: i32, fd: c_int) -> Option<InternetSocket> {
         local: end(ini.local, ini.local_port),
         remote: end(ini.foreign, ini.foreign_port),
         tcp,
+        handle: info.pcb,
     })
 }
 
@@ -877,6 +929,39 @@ pub fn fd_target(fd: RawFd) -> Option<PathBuf> {
 pub fn folds_case(directory: &CStr) -> bool {
     // SAFETY: a NUL-terminated path; `pathconf` reads nothing else.
     unsafe { libc::pathconf(directory.as_ptr(), libc::_PC_CASE_SENSITIVE) == 0 }
+}
+
+/// The kernel's own name for the file at `path`, which takes no more than leave
+/// to look at it.
+pub fn full_path(path: &std::path::Path) -> io::Result<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct Answer {
+        length: u32,
+        name: libc::attrreference_t,
+        text: [u8; libc::PATH_MAX as usize],
+    }
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: plain data, for which zero is a value.
+    let (mut wanted, mut answer): (libc::attrlist, Answer) = unsafe { std::mem::zeroed() };
+    wanted.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+    wanted.commonattr = libc::ATTR_CMN_FULLPATH;
+    // SAFETY: a NUL-terminated path, and two live locals of the sizes given.
+    let rc = unsafe {
+        libc::getattrlist(
+            path.as_ptr(),
+            (&raw mut wanted).cast(),
+            (&raw mut answer).cast(),
+            size_of::<Answer>(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let text = CStr::from_bytes_until_nul(&answer.text).map_err(|_| io::ErrorKind::InvalidData)?;
+    Ok(std::ffi::OsStr::from_bytes(text.to_bytes()).into())
 }
 
 // `F_PREALLOCATE` counts from the end of the file, not from an offset.

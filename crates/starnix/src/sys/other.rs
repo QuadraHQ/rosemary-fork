@@ -3,6 +3,8 @@
 
 pub mod signal;
 
+pub(crate) use crate::files::unsupported as files;
+
 pub(crate) use crate::sandbox::none as sandbox;
 
 /// No call reaches this process's memory through the kernel more directly
@@ -111,6 +113,10 @@ pub fn internet_socket(_pid: i32, _fd: i32) -> Option<crate::socket::InternetSoc
     None
 }
 
+pub fn unix_socket(_pid: i32, _fd: i32) -> Option<crate::socket::UnixSocket> {
+    None
+}
+
 pub fn region_count(pid: i32) -> Option<u32> {
     regions(pid).ok().map(|regions| regions.len() as u32)
 }
@@ -192,6 +198,10 @@ pub fn fd_target(fd: RawFd) -> Option<PathBuf> {
 
 pub fn folds_case(_directory: &std::ffi::CStr) -> bool {
     false
+}
+
+pub fn full_path(_: &std::path::Path) -> io::Result<std::path::PathBuf> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 pub fn reserve(_: RawFd, _: libc::off_t, _: libc::off_t) -> io::Result<()> {

@@ -65,6 +65,8 @@ pub mod memory {
     }
 }
 
+pub(crate) use crate::files::unsupported as files;
+
 use std::ffi::{CStr, OsStr, c_char, c_void};
 use std::io;
 use std::os::{
@@ -298,6 +300,10 @@ pub fn descriptors(pid: i32) -> io::Result<Vec<Descriptor>> {
 
 /// FIXME (ACCURACY): `KERN_PROC_FILEDESC` holds the endpoints, unread here.
 pub fn internet_socket(_pid: i32, _fd: i32) -> Option<crate::socket::InternetSocket> {
+    None
+}
+
+pub fn unix_socket(_pid: i32, _fd: i32) -> Option<crate::socket::UnixSocket> {
     None
 }
 
@@ -554,6 +560,10 @@ pub fn fd_target(fd: RawFd) -> Option<PathBuf> {
 
 pub fn folds_case(_directory: &std::ffi::CStr) -> bool {
     false
+}
+
+pub fn full_path(_: &std::path::Path) -> io::Result<std::path::PathBuf> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 // `posix_fallocate` is all there is, and it grows the file.
