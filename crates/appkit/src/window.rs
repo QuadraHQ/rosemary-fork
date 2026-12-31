@@ -1902,6 +1902,11 @@ fn creation_flags(style_mask: usize, transparent: bool, api: Api) -> u64 {
     // and its GL and Vulkan visuals would pass the guest's alpha through.
     // The virtual desktop composites with alpha itself, whatever shows it.
     let alpha = sdl3::video::is_wayland() || sdl3::desktop::active();
+    // Not for OpenGL, which has no way to present a surface with alpha as an
+    // opaque one: every frame would need its own alpha filled in, and writing
+    // one channel of a whole frame takes a tenth of an integrated GPU's frame
+    // rate. Its corners stay square, as a maximized window's are.
+    let alpha = alpha && !matches!(api, Api::OpenGl);
     if style_mask & style::TITLED != 0 && draws_own_titlebar() && alpha {
         flags |= sdl3::video::flags::TRANSPARENT;
     }
@@ -6132,6 +6137,14 @@ mod tests {
         assert_ne!(gl & flags::OPENGL, 0);
         assert_eq!(gl & flags::VULKAN, 0);
         assert_eq!(gl & flags::METAL, 0);
+
+        // Alpha costs an OpenGL window a pass over every frame, so only a
+        // guest that asks for it gets it.
+        assert_eq!(gl & flags::TRANSPARENT, 0);
+        assert_eq!(
+            creation_flags(style::TITLED, true, Api::OpenGl) & flags::TRANSPARENT != 0,
+            !sdl3::video::is_x11()
+        );
 
         // Never both, whatever the style: SDL refuses such a window, and the
         // whole point is that at most one driver owns the surface.
