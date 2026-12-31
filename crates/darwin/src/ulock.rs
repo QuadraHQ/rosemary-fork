@@ -5,6 +5,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::AtomicU32;
 
+use crate::low_power_wait::Monitor;
 use crate::wait_word::{self, Scope, WakeCount};
 
 /// The operation, in the low byte of the first argument. From `<sys/ulock.h>`.
@@ -198,7 +199,18 @@ static SPINS: u32 = std::env::var("ROSEMARY_ULOCK_SPINS")
     .and_then(|spins| spins.parse().ok())
     .unwrap_or(SPINS_BEFORE_PARKING);
 
+/// What one [`std::hint::spin_loop`] takes, in time-stamp counter cycles, to
+/// make a rest last about as long as the re-reads it stands in for.
+const CYCLES_PER_SPIN: u64 = 40;
+
+#[static_init::dynamic]
+static MONITOR: Option<Monitor> = Monitor::of_this_processor()
+    .filter(|_| std::env::var("ROSEMARY_ULOCK_LOW_POWER").as_deref() != Ok("0"));
+
 /// Whether the word at `addr` stops being `value` within the spin.
+///
+/// The first re-reads are plain ones, which see a quick hand-off soonest. A
+/// longer spin rests the core for what is left, where the processor can.
 ///
 /// # Safety
 ///
@@ -217,13 +229,25 @@ unsafe fn changes_soon(addr: *mut c_void, value: u64, wide: bool) -> bool {
         true => value,
         false => u64::from(value as u32),
     };
-    for _ in 0..*SPINS {
+    let monitor = *MONITOR;
+    let plain = match monitor {
+        Some(_) => (*SPINS).min(SPINS_BEFORE_PARKING),
+        None => *SPINS,
+    };
+    for _ in 0..plain {
         if read() != expected {
             return true;
         }
         std::hint::spin_loop();
     }
-    false
+    match monitor {
+        Some(monitor) if *SPINS > plain => {
+            let cycles = u64::from(*SPINS - plain) * CYCLES_PER_SPIN;
+            // SAFETY: this processor's own monitor, and the caller's word.
+            unsafe { monitor.wait_for(addr.cast(), cycles, || read() != expected) }
+        }
+        _ => false,
+    }
 }
 
 /// `int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value)`.

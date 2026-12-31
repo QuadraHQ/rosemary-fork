@@ -84,6 +84,7 @@ pub mod libgen;
 pub mod libmacho;
 pub mod libproc;
 pub mod locale;
+mod low_power_wait;
 pub mod mach;
 pub mod malloc;
 pub mod math;
