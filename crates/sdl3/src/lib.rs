@@ -270,8 +270,7 @@ struct Api {
     SDL_IsMainThread: Option<unsafe extern "C" fn() -> bool>,
     SDL_RunOnMainThread:
         Option<unsafe extern "C" fn(unsafe extern "C" fn(*mut c_void), *mut c_void, bool) -> bool>,
-    SDL_CreatePopupWindow:
-        Option<unsafe extern "C" fn(Window, c_int, c_int, c_int, c_int, u64) -> Window>,
+    SDL_CreateWindowWithProperties: Option<unsafe extern "C" fn(PropertiesId) -> Window>,
     SDL_GetWindowParent: Option<unsafe extern "C" fn(Window) -> Window>,
     SDL_DestroyWindow: Option<unsafe extern "C" fn(Window)>,
     SDL_SetWindowTitle: Option<unsafe extern "C" fn(Window, *const c_char) -> bool>,
@@ -297,6 +296,7 @@ struct Api {
     SDL_MinimizeWindow: Option<unsafe extern "C" fn(Window) -> bool>,
     SDL_MaximizeWindow: Option<unsafe extern "C" fn(Window) -> bool>,
     SDL_RestoreWindow: Option<unsafe extern "C" fn(Window) -> bool>,
+    SDL_SyncWindow: Option<unsafe extern "C" fn(Window) -> bool>,
     SDL_SetWindowMinimumSize: Option<unsafe extern "C" fn(Window, c_int, c_int) -> bool>,
     SDL_ShowWindowSystemMenu: Option<unsafe extern "C" fn(Window, c_int, c_int) -> bool>,
     SDL_SetWindowHitTest:
@@ -393,6 +393,12 @@ struct Api {
     SDL_GetCurrentVideoDriver: Option<unsafe extern "C" fn() -> *const c_char>,
     SDL_GetWindowProperties: Option<unsafe extern "C" fn(Window) -> PropertiesId>,
     SDL_GetGlobalProperties: Option<unsafe extern "C" fn() -> PropertiesId>,
+    SDL_CreateProperties: Option<unsafe extern "C" fn() -> PropertiesId>,
+    SDL_DestroyProperties: Option<unsafe extern "C" fn(PropertiesId)>,
+    SDL_SetPointerProperty:
+        Option<unsafe extern "C" fn(PropertiesId, *const c_char, *mut c_void) -> bool>,
+    SDL_SetNumberProperty: Option<unsafe extern "C" fn(PropertiesId, *const c_char, i64) -> bool>,
+    SDL_SetBooleanProperty: Option<unsafe extern "C" fn(PropertiesId, *const c_char, bool) -> bool>,
     SDL_GetNumberProperty: Option<unsafe extern "C" fn(PropertiesId, *const c_char, i64) -> i64>,
     SDL_GetPointerProperty:
         Option<unsafe extern "C" fn(PropertiesId, *const c_char, *mut c_void) -> *mut c_void>,
@@ -537,7 +543,7 @@ fn api() -> Option<&'static Api> {
             SDL_Metal_DestroyView,
             SDL_Metal_GetLayer,
             SDL_CreateWindow,
-            SDL_CreatePopupWindow,
+            SDL_CreateWindowWithProperties,
             SDL_GetWindowParent,
             SDL_DestroyWindow,
             SDL_SetWindowTitle,
@@ -561,6 +567,7 @@ fn api() -> Option<&'static Api> {
             SDL_MinimizeWindow,
             SDL_MaximizeWindow,
             SDL_RestoreWindow,
+            SDL_SyncWindow,
             SDL_SetWindowMinimumSize,
             SDL_ShowWindowSystemMenu,
             SDL_SetWindowHitTest,
@@ -645,6 +652,11 @@ fn api() -> Option<&'static Api> {
             SDL_GetCurrentVideoDriver,
             SDL_GetWindowProperties,
             SDL_GetGlobalProperties,
+            SDL_CreateProperties,
+            SDL_DestroyProperties,
+            SDL_SetPointerProperty,
+            SDL_SetNumberProperty,
+            SDL_SetBooleanProperty,
             SDL_GetNumberProperty,
             SDL_GetPointerProperty,
             SDL_OpenAudioDeviceStream,
@@ -3896,6 +3908,7 @@ pub mod video {
         unsafe { f(window, parent) }
     }
 
+    /// A popup the host may move to keep it on the screen and clear of panels.
     pub fn create_popup_window(
         parent: Window,
         offset_x: i32,
@@ -3904,10 +3917,82 @@ pub mod video {
         height: i32,
         flags: u64,
     ) -> Option<Window> {
+        create_popup(parent, offset_x, offset_y, width, height, flags, true)
+    }
+
+    /// A popup that stays at its offset from `parent`. A Wayland compositor
+    /// may otherwise keep one clear of a panel its parent covers.
+    pub fn create_unconstrained_popup_window(
+        parent: Window,
+        offset_x: i32,
+        offset_y: i32,
+        width: i32,
+        height: i32,
+        flags: u64,
+    ) -> Option<Window> {
+        create_popup(parent, offset_x, offset_y, width, height, flags, false)
+    }
+
+    /// `SDL_CreatePopupWindow`, which cannot say whether to constrain.
+    fn create_native_popup(
+        parent: Window,
+        (x, y): (i32, i32),
+        (width, height): (i32, i32),
+        flags: u64,
+        constrain: bool,
+    ) -> Option<Window> {
+        let api = api()?;
+        let create = api.SDL_CreateWindowWithProperties?;
+        let create_properties = api.SDL_CreateProperties?;
+        let destroy_properties = api.SDL_DestroyProperties?;
+        let set_pointer = api.SDL_SetPointerProperty?;
+        let set_number = api.SDL_SetNumberProperty?;
+        let set_boolean = api.SDL_SetBooleanProperty?;
+        // SAFETY: the caller's live parent, and a property set made and
+        // destroyed here.
+        unsafe {
+            let properties = create_properties();
+            if properties == 0 {
+                return None;
+            }
+            let numbers = [
+                (c"SDL.window.create.x", i64::from(x)),
+                (c"SDL.window.create.y", i64::from(y)),
+                (c"SDL.window.create.width", i64::from(width)),
+                (c"SDL.window.create.height", i64::from(height)),
+                // SDL reads the 64-bit flags back from a signed number.
+                (c"SDL.window.create.flags", flags as i64),
+            ];
+            let set = set_pointer(properties, c"SDL.window.create.parent".as_ptr(), parent)
+                && numbers
+                    .iter()
+                    .all(|(name, value)| set_number(properties, name.as_ptr(), *value))
+                && set_boolean(
+                    properties,
+                    c"SDL.window.create.constrain_popup".as_ptr(),
+                    constrain,
+                );
+            let window = match set {
+                true => create(properties),
+                false => std::ptr::null_mut(),
+            };
+            destroy_properties(properties);
+            (!window.is_null()).then_some(window)
+        }
+    }
+
+    fn create_popup(
+        parent: Window,
+        offset_x: i32,
+        offset_y: i32,
+        width: i32,
+        height: i32,
+        flags: u64,
+        constrain: bool,
+    ) -> Option<Window> {
         if !init_video() || parent.is_null() {
             return None;
         }
-        let create = api()?.SDL_CreatePopupWindow?;
         let mut live = LIVE_WINDOWS.lock().expect("live SDL windows");
         if !live
             .get(&(parent as usize))
@@ -3923,9 +4008,15 @@ pub mod video {
                 flags,
                 Some((parent, offset_x, offset_y)),
             )?,
-            // SAFETY: the live registry prevents logical parent teardown until
-            // the child has been inserted.
-            false => unsafe { create(parent, offset_x, offset_y, width, height, flags) },
+            // The live registry prevents logical parent teardown until the
+            // child has been inserted.
+            false => create_native_popup(
+                parent,
+                (offset_x, offset_y),
+                (width, height),
+                flags,
+                constrain,
+            )?,
         };
         if window.is_null() {
             return None;
@@ -4196,6 +4287,8 @@ pub mod video {
     }
 
     window_call! {
+        // Virtual desktop requests already wait for the host's reply.
+        sync_window => SDL_SyncWindow, |window| crate::desktop::owns(window).then_some(true);
         raise_window => SDL_RaiseWindow, |window| crate::desktop::raise_window(window, true);
         start_text_input => SDL_StartTextInput, crate::desktop::start_text_input;
         stop_text_input => SDL_StopTextInput, crate::desktop::stop_text_input;
@@ -4680,6 +4773,7 @@ pub mod video {
             return None;
         }
         let create = api()?.SDL_GL_CreateContext?;
+        gl_current_may_change();
         // SAFETY: a window created with `flags::OPENGL`.
         let context = unsafe { create(window) };
         (!context.is_null()).then_some(context)
@@ -4706,6 +4800,7 @@ pub mod video {
         let Some(f) = api().and_then(|a| a.SDL_GL_DestroyContext) else {
             return;
         };
+        gl_current_may_change();
         // SAFETY: a context this crate created.
         unsafe { f(context) };
     }
@@ -4728,10 +4823,25 @@ pub mod video {
         }
     }
 
+    thread_local! {
+        static GL_CURRENT_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+    }
+
+    /// A number, never 0, that changes whenever this thread's current context
+    /// may have, or may have been another thread's in between.
+    pub fn gl_current_epoch() -> u64 {
+        GL_CURRENT_EPOCH.get()
+    }
+
+    fn gl_current_may_change() {
+        GL_CURRENT_EPOCH.set(GL_CURRENT_EPOCH.get() + 1);
+    }
+
     pub fn gl_make_current(window: Window, context: GlContext) -> bool {
         let Some(f) = api().and_then(|a| a.SDL_GL_MakeCurrent) else {
             return false;
         };
+        gl_current_may_change();
         // SAFETY: a window and a context this crate created.
         unsafe { f(window, context) }
     }
@@ -6294,9 +6404,12 @@ pub mod video {
             .map_or(0, |f| unsafe { f() })
     }
 
-    /// Whether the key at `scancode` is down, as SDL's keyboard state has it:
-    /// what a focused window has been sent, cleared when focus leaves.
-    pub fn key_down(scancode: u32) -> bool {
+    /// Whether the key at `scancode` is held, as far as this process's focused
+    /// window has been told: SDL lets go of every key when focus leaves.
+    ///
+    /// FIXME (ACCURACY): always false on the virtual desktop, whose host does
+    /// not say which keys are held.
+    pub fn key_is_held(scancode: u32) -> bool {
         if crate::desktop::active() {
             return false;
         }
@@ -6304,8 +6417,9 @@ pub mod video {
             return false;
         };
         let mut count: c_int = 0;
-        // SAFETY: SDL's own array, `count` entries long, alive for the program.
+        // SAFETY: a writable int.
         let state = unsafe { f(&mut count) };
+        // SAFETY: SDL's own array of `count` entries, there for good.
         !state.is_null()
             && (scancode as usize) < count.max(0) as usize
             && unsafe { *state.add(scancode as usize) }
@@ -6725,7 +6839,7 @@ pub mod audio {
     /// `SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK`.
     const DEFAULT_PLAYBACK: u32 = 0xFFFF_FFFF;
     /// `SDL_AUDIO_DEVICE_DEFAULT_RECORDING`.
-    const DEFAULT_RECORDING: u32 = 0xFFFF_FFFE;
+    pub const DEFAULT_RECORDING: u32 = 0xFFFF_FFFE;
 
     /// Start the audio subsystem, once - see `video::init_video` for why this is
     /// not done at load.
@@ -6765,6 +6879,7 @@ pub mod audio {
     ///
     /// As [`open_playback`].
     pub unsafe fn open_recording_sized(
+        device: u32,
         spec: AudioSpec,
         frames: u32,
         callback: AudioStreamCallback,
@@ -6776,7 +6891,7 @@ pub mod audio {
         let value = std::ffi::CString::new(frames.to_string()).ok()?;
         super::video::set_hint(HINT_SAMPLE_FRAMES, &value);
         // SAFETY: the caller's obligation.
-        let stream = unsafe { open_recording(spec, callback, userdata) };
+        let stream = unsafe { open_recording(device, spec, callback, userdata) };
         if let Some(reset) = api().and_then(|a| a.SDL_ResetHint) {
             // SAFETY: a NUL-terminated name.
             unsafe { reset(HINT_SAMPLE_FRAMES.as_ptr()) };
@@ -6784,8 +6899,8 @@ pub mod audio {
         stream
     }
 
-    /// Open the default recording device, converting from whatever it runs at
-    /// to `spec`. Paused, as [`open_playback`]'s is.
+    /// Open [`DEFAULT_RECORDING`] or a device from [`recording_devices`],
+    /// converting to `spec`. Paused, as [`open_playback`]'s is.
     ///
     /// The callback is told when captured bytes have arrived in the stream,
     /// rather than asked for more.
@@ -6794,12 +6909,13 @@ pub mod audio {
     ///
     /// As [`open_playback`].
     pub unsafe fn open_recording(
+        device: u32,
         spec: AudioSpec,
         callback: AudioStreamCallback,
         userdata: *mut c_void,
     ) -> Option<AudioStream> {
         // SAFETY: the caller's obligation.
-        unsafe { open_device(DEFAULT_RECORDING, spec, callback, userdata) }
+        unsafe { open_device(device, spec, callback, userdata) }
     }
 
     /// # Safety
@@ -6845,28 +6961,41 @@ pub mod audio {
         unsafe { f(device, &mut spec, std::ptr::null_mut()) }.then_some(spec)
     }
 
-    /// Whether the host has anything to record from. The default recording
-    /// device opens whichever one that is, so only whether there is one matters.
-    pub fn has_recording_device() -> bool {
+    /// A physical or virtual input and the SDL id that opens that exact source.
+    pub struct RecordingDevice {
+        pub id: u32,
+        pub name: String,
+        pub spec: Option<AudioSpec>,
+    }
+
+    /// Enumerate without opening any recording streams.
+    pub fn recording_devices() -> Vec<RecordingDevice> {
         if !init_audio() {
-            return false;
+            return Vec::new();
         }
         let Some(api) = api() else {
-            return false;
+            return Vec::new();
         };
         let (Some(get), Some(free)) = (api.SDL_GetAudioRecordingDevices, api.SDL_free) else {
-            return false;
+            return Vec::new();
         };
         let mut count: c_int = 0;
-        // SAFETY: SDL writes the count and returns an array from its own
-        // allocator, freed below.
-        unsafe {
-            let ids = get(&mut count);
-            if !ids.is_null() {
-                free(ids.cast());
-            }
+        // SAFETY: a writable count and SDL's array of that many device ids.
+        let ids = unsafe { get(&mut count) };
+        if ids.is_null() {
+            return Vec::new();
         }
-        count > 0
+        let devices = unsafe { std::slice::from_raw_parts(ids, count.max(0) as usize) }
+            .iter()
+            .map(|&id| RecordingDevice {
+                id,
+                name: name_of(id).unwrap_or_else(|| format!("Input {id}")),
+                spec: format_of(id),
+            })
+            .collect();
+        // SAFETY: returned by SDL, and no references to its array remain.
+        unsafe { free(ids.cast()) };
+        devices
     }
 
     /// # Safety

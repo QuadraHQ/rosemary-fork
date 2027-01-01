@@ -3844,12 +3844,11 @@ unsafe extern "C" fn no(_receiver: Id, _sel: Sel) -> u8 {
     0
 }
 
-/// Whether `method` is NSView's own `-acceptsFirstResponder`. It answers yes
-/// for every view, so it says nothing about whether a click should focus one.
+/// Whether `method` is NSView's own `-acceptsFirstResponder`. It answers yes for
+/// every view, so it says nothing about whether a click should focus one.
 ///
-/// Compared as methods, not by IMP: the compiler merges functions with the
-/// same body, so another class's override which also only answers yes can have
-/// the same address.
+/// The method is compared, not its IMP: a function's address is not unique, so
+/// another class's own answer can share it.
 pub(crate) fn is_default_accepts_first_responder(method: &objc::class::Method) -> bool {
     objc::class::lookup(c"NSView")
         .and_then(|class| class.method(objc::sel::get("acceptsFirstResponder")))

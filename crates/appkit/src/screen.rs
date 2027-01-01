@@ -2500,12 +2500,10 @@ pub fn apply_mouse_association() {
 
 /// `bool CGEventSourceKeyState(CGEventSourceStateID, CGKeyCode)`.
 ///
-/// From SDL's keyboard state, the keys held while one of this process's
-/// windows has the keyboard: a game polls this to see whether a movement key
-/// is still down, and a constant "no" let go of it mid-step. A key held while
-/// no window here is focused reads as up, which the window server would not
-/// say, but SDL releases every key when focus leaves, so events agree.
+/// FIXME (ACCURACY): a Mac asks the window server, which knows of keys held in
+/// any program. No host tells this process about those, so a key reads as up
+/// while no window here is focused.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn CGEventSourceKeyState(_source: i32, key: u16) -> u8 {
-    crate::keymap::scancode_of(key).is_some_and(sdl3::video::key_down) as u8
+    crate::keymap::is_held(key, sdl3::video::key_is_held) as u8
 }

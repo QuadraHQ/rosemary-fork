@@ -546,18 +546,18 @@ pub fn key_code(scancode: u32, key: u32, sdl_modifiers: u16) -> u16 {
         0 => key,
         _ => typed_key(scancode, key, sdl_modifiers & !keymod::SHIFT),
     };
-    let symbol = match char::from_u32(keypad_character(key).unwrap_or(key)) {
-        Some('/') => vk::ANSI_SLASH,
-        Some(';') => vk::ANSI_SEMICOLON,
-        Some('\'') => vk::ANSI_QUOTE,
-        Some('`') => vk::ANSI_GRAVE,
-        Some('[') => vk::ANSI_LEFT_BRACKET,
-        Some(']') => vk::ANSI_RIGHT_BRACKET,
-        Some('\\') => vk::ANSI_BACKSLASH,
-        Some('-') => vk::ANSI_MINUS,
-        Some('=') => vk::ANSI_EQUAL,
-        Some(',') => vk::ANSI_COMMA,
-        Some('.') => vk::ANSI_PERIOD,
+    let symbol = match characters(scancode, key).as_str() {
+        "/" => vk::ANSI_SLASH,
+        ";" => vk::ANSI_SEMICOLON,
+        "'" => vk::ANSI_QUOTE,
+        "`" => vk::ANSI_GRAVE,
+        "[" => vk::ANSI_LEFT_BRACKET,
+        "]" => vk::ANSI_RIGHT_BRACKET,
+        "\\" => vk::ANSI_BACKSLASH,
+        "-" => vk::ANSI_MINUS,
+        "=" => vk::ANSI_EQUAL,
+        "," => vk::ANSI_COMMA,
+        "." => vk::ANSI_PERIOD,
         _ => return virtual_key(scancode),
     };
     // A modifier or command chord is about the key's place, not its symbol.
@@ -567,25 +567,12 @@ pub fn key_code(scancode: u32, key: u32, sdl_modifiers: u16) -> u16 {
     }
 }
 
-/// The character a numpad key types: SDL names numpad keys by their place
-/// (`SDLK_KP_*`, the scancode with bit 30 set), not by their character.
-fn keypad_character(key: u32) -> Option<u32> {
-    const SCANCODE_KEY: u32 = 1 << 30;
-    let character = match key.checked_sub(SCANCODE_KEY)? {
-        digit @ scancode::KP_1..=scancode::KP_9 => {
-            return Some('1' as u32 + digit - scancode::KP_1);
-        }
-        scancode::KP_0 => '0',
-        scancode::KP_MULTIPLY => '*',
-        scancode::KP_PLUS => '+',
-        scancode::KP_DIVIDE => '/',
-        scancode::KP_MINUS => '-',
-        scancode::KP_EQUALS => '=',
-        scancode::KP_COMMA => ',',
-        scancode::KP_PERIOD | scancode::KP_DECIMAL => '.',
-        _ => return None,
-    };
-    Some(character as u32)
+/// Whether a key reported to the guest as `key` is held, going by the scancodes
+/// `held` answers for.
+pub fn is_held(key: u16, held: impl Fn(u32) -> bool) -> bool {
+    VIRTUAL_KEYS
+        .iter()
+        .any(|&(scancode, _)| held(scancode) && virtual_key(scancode) == key)
 }
 
 pub fn virtual_key(scancode: u32) -> u16 {
@@ -736,16 +723,25 @@ pub fn typed_key(scancode: u32, keycode: u32, sdl_modifiers: u16) -> u32 {
 /// The text `-characters` reports, from SDL's keycode.
 ///
 /// SDL's keycode for a printable key *is* its Unicode scalar, so those need no
-/// table. The rest are the private-use scalars AppKit puts in `-characters` for
-/// a function key, because a guest walking the string sees the same length and
-/// the same values it would on Apple's - and a key with neither is the empty
-/// string, which is what AppKit gives for a modifier.
+/// table, except on the numpad, whose keycodes only name the key; a Mac has no
+/// Num Lock, so those always type. The rest are the private-use scalars AppKit
+/// puts in `-characters` for a function key, because a guest walking the string
+/// sees the same length and the same values it would on Apple's - and a key
+/// with neither is the empty string, which is what AppKit gives for a modifier.
 pub fn characters(code: u32, keycode: u32) -> String {
-    let keycode = keypad_character(keycode).unwrap_or(keycode);
     if let Some(c) = char::from_u32(keycode).filter(|c| !c.is_control()) {
         return c.to_string();
     }
-    let private = match code {
+    let scalar = match code {
+        scancode::KP_1..=scancode::KP_9 => '1' as u32 + (code - scancode::KP_1),
+        scancode::KP_0 => '0' as u32,
+        scancode::KP_PERIOD | scancode::KP_DECIMAL => '.' as u32,
+        scancode::KP_COMMA => ',' as u32,
+        scancode::KP_DIVIDE => '/' as u32,
+        scancode::KP_MULTIPLY => '*' as u32,
+        scancode::KP_MINUS => '-' as u32,
+        scancode::KP_PLUS => '+' as u32,
+        scancode::KP_EQUALS => '=' as u32,
         scancode::UP => 0xF700,
         scancode::DOWN => 0xF701,
         scancode::LEFT => 0xF702,
@@ -763,9 +759,7 @@ pub fn characters(code: u32, keycode: u32) -> String {
         scancode::TAB => 0x0009,
         _ => return String::new(),
     };
-    char::from_u32(private)
-        .map(String::from)
-        .unwrap_or_default()
+    char::from_u32(scalar).map(String::from).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1090,6 +1084,35 @@ mod tests {
             flags::CONTROL | flags::OPTION | flags::DEVICE_LCTL | flags::DEVICE_LALT
         );
         assert_eq!(modifiers(keymod::NONE), 0);
+    }
+
+    #[test]
+    fn numpad_keys_carry_the_characters_they_type() {
+        /// `SDLK_SCANCODE_MASK`, which marks a keycode that is no character.
+        const SCANCODE_KEY: u32 = 1 << 30;
+        for (scancode, typed) in [
+            (scancode::KP_1, "1"),
+            (scancode::KP_9, "9"),
+            (scancode::KP_0, "0"),
+            (scancode::KP_PERIOD, "."),
+            (scancode::KP_DIVIDE, "/"),
+            (scancode::KP_MULTIPLY, "*"),
+            (scancode::KP_MINUS, "-"),
+            (scancode::KP_PLUS, "+"),
+            (scancode::KP_EQUALS, "="),
+            (scancode::KP_ENTER, "\r"),
+        ] {
+            assert_eq!(characters(scancode, SCANCODE_KEY | scancode), typed);
+        }
+    }
+
+    #[test]
+    fn a_held_key_is_the_one_its_events_name() {
+        for scancode in [scancode::W, scancode::KP_7, scancode::LCTRL, scancode::LGUI] {
+            let held = |asked| asked == scancode;
+            assert!(is_held(virtual_key(scancode), held));
+            assert!(!is_held(vk::SPACE, held));
+        }
     }
 
     #[test]

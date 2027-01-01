@@ -202,19 +202,27 @@ pub unsafe extern "C" fn CGLDescribeRenderer(
         // `kCGLSupersampleBit | kCGLMultisampleBit`.
         property::SAMPLE_MODES => 3,
         property::SAMPLE_ALPHA => 1,
-        // `GLint`, so a card with more than two gigabytes saturates here;
-        // the megabyte properties exist for the callers that want the rest.
-        property::VIDEO_MEMORY | property::TEXTURE_MEMORY => {
-            i32::try_from(memory_bytes()).unwrap_or(i32::MAX)
-        }
-        property::VIDEO_MEMORY_MEGABYTES | property::TEXTURE_MEMORY_MEGABYTES => {
-            i32::try_from(memory_bytes() >> 20).unwrap_or(i32::MAX)
-        }
+        property::VIDEO_MEMORY
+        | property::TEXTURE_MEMORY
+        | property::VIDEO_MEMORY_MEGABYTES
+        | property::TEXTURE_MEMORY_MEGABYTES => memory_property(prop, memory_bytes()),
         _ => return K_CGL_BAD_PROPERTY,
     };
     // SAFETY: the caller states `value` is writable.
     unsafe { *value = answer };
     K_CGL_NO_ERROR
+}
+
+/// How `prop` states `bytes` of memory. The byte counts stop at the largest
+/// `GLint`, which is why there are properties in megabytes as well.
+fn memory_property(prop: u32, bytes: u64) -> i32 {
+    let value = match prop {
+        property::VIDEO_MEMORY_MEGABYTES | property::TEXTURE_MEMORY_MEGABYTES => {
+            bytes / BYTES_PER_MEGABYTE
+        }
+        _ => bytes,
+    };
+    i32::try_from(value).unwrap_or(i32::MAX)
 }
 
 /// The GPU's memory in bytes.
@@ -310,7 +318,7 @@ fn memory_from_driver() -> Option<u64> {
     };
     u64::try_from(kilobytes)
         .ok()
-        .filter(|&kilobytes| kilobytes > 0)
+        .filter(|kilobytes| *kilobytes > 0)
         .map(|kilobytes| kilobytes * 1024)
 }
 
@@ -414,6 +422,19 @@ mod tests {
         let null = std::ptr::null_mut();
         let rc = CGLTexImageIOSurface2D(null, target, internal, 1024, 512, format, kind, null, 0);
         assert_eq!(rc, crate::surface::error::BAD_CONTEXT);
+    }
+
+    #[test]
+    fn a_large_gpu_is_stated_in_full_in_megabytes() {
+        let bytes = 12 << 30;
+        for (prop, value) in [
+            (property::VIDEO_MEMORY, i32::MAX),
+            (property::TEXTURE_MEMORY, i32::MAX),
+            (property::VIDEO_MEMORY_MEGABYTES, 12 << 10),
+            (property::TEXTURE_MEMORY_MEGABYTES, 12 << 10),
+        ] {
+            assert_eq!(memory_property(prop, bytes), value, "property {prop}");
+        }
     }
 
     /// One renderer, and it is accelerated and online - which is the pair a

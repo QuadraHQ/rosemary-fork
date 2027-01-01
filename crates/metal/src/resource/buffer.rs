@@ -301,8 +301,8 @@ impl Buffer {
             .map(|mirror| (mirror.buffer.buffer, self.inner.length))
     }
 
-    /// A managed buffer's device copy and its stale ranges, which are
-    /// cleared: the caller carries them over.
+    /// A managed buffer's device copy and its stale ranges, which are cleared:
+    /// the caller carries them over.
     pub(crate) fn take_stale(&self) -> Option<(vk::Buffer, StaleRanges)> {
         let mirror = self.mirror.as_ref()?;
         let stale = std::mem::take(&mut *mirror.stale.lock().unwrap_or_else(|e| e.into_inner()));

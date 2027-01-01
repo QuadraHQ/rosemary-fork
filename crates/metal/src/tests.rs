@@ -2219,6 +2219,31 @@ fn a_shared_event_notification_runs_on_its_listener() {
     }
 }
 
+/// The driver frees what the worker waits in as the process exits.
+#[test]
+fn exit_brings_the_shared_event_worker_out_of_the_driver() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let block = GlobalBlock::new(record_event_notification as *const std::ffi::c_void);
+    // SAFETY: live Metal objects and a global notification block.
+    unsafe {
+        let event = send(device, "newSharedEvent");
+        let listener = send(
+            objc::class::ptr(objc::class::lookup(c"MTLSharedEventListener").unwrap()) as Id,
+            "new",
+        );
+        let (notify, sel) = method::<unsafe extern "C" fn(Id, Sel, Id, u64, Id)>(
+            event,
+            "notifyListener:atValue:block:",
+        );
+        // Never signalled, so the worker is left waiting for it.
+        notify(event, sel, listener, 7, block.id());
+        assert!(crate::event::stop_workers_for_test());
+    }
+}
+
 #[test]
 fn shared_event_notifications_are_watched_per_device() {
     isolate_metal_fixture!();
@@ -5077,6 +5102,49 @@ fn visibility_results_keep_their_offsets_across_query_pools() {
     }
 }
 
+/// Setting the mode and offset already counting takes no new query, and the
+/// result still holds every counted draw.
+#[test]
+fn setting_the_same_visibility_result_again_keeps_the_query() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let Some(fixture) = covering_draw(device) else {
+        return;
+    };
+    let results = results_buffer(device, 2, 0);
+    let pass = fixture.pass(results);
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let command = send(fixture.queue, "commandBuffer");
+        let render = render_encoder(command, pass);
+        fixture.bind(render);
+        let taken = || crate::encoder::queries_taken(command);
+        set_visibility_mode(render, VISIBILITY_COUNTING, 0);
+        draw(render, 3);
+        set_visibility_mode(render, VISIBILITY_COUNTING, 0);
+        draw(render, 3);
+        assert_eq!(taken(), 1, "the same mode and offset");
+        set_visibility_mode(render, VISIBILITY_COUNTING, 8);
+        draw(render, 3);
+        assert_eq!(taken(), 2, "another offset");
+        set_visibility_mode(render, VISIBILITY_DISABLED, 0);
+        draw(render, 3);
+        set_visibility_mode(render, VISIBILITY_COUNTING, 8);
+        draw(render, 3);
+        assert_eq!(taken(), 3, "after disabling");
+        // An unknown mode ends the query, so this draw is not counted.
+        set_visibility_mode(render, 99, 8);
+        draw(render, 3);
+        send_void(render, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+    }
+    assert_eq!(result_at(results, 0), 2 * COVERING_SIZE * COVERING_SIZE);
+    assert_eq!(result_at(results, 1), 2 * COVERING_SIZE * COVERING_SIZE);
+}
+
 /// `MTLVisibilityResultTypeAccumulate` adds to the count already in the
 /// buffer rather than starting from zero.
 #[test]
@@ -6089,6 +6157,46 @@ fn a_managed_buffer_carries_modified_ranges_between_its_copies() {
     }
 }
 
+/// What the device wrote between two ranges the CPU modified is not named by
+/// either `-didModifyRange:`, so the device's copy keeps it.
+#[test]
+fn separately_modified_ranges_leave_what_the_device_wrote_between_them() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device_without_unified_memory() else {
+        return;
+    };
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let managed = new_buffer(device, std::ptr::null(), 16, MANAGED);
+        let shared = new_buffer(device, std::ptr::null(), 16, 0);
+        let queue = new_command_queue(device, std::ptr::null());
+        let copy = |from: Id, to: Id| {
+            let command = send(queue, "commandBuffer");
+            let blit = send(command, "blitCommandEncoder");
+            copy_buffer(blit, from, to, 16);
+            send_void(blit, "endEncoding");
+            send_void(command, "commit");
+            send_void(command, "waitUntilCompleted");
+        };
+        let words_of = |buffer: Id| {
+            let contents = object::body::<resource::Buffer>(buffer).inner.contents as *mut u32;
+            std::slice::from_raw_parts_mut(contents, 4)
+        };
+        words_of(shared).copy_from_slice(&[9, 9, 9, 9]);
+        copy(shared, managed);
+
+        words_of(managed).copy_from_slice(&[1, 2, 3, 4]);
+        did_modify_range(managed, 0, 4);
+        did_modify_range(managed, 12, 4);
+        copy(managed, shared);
+        assert_eq!(words_of(shared), [1, 9, 9, 4]);
+
+        for buffer in [managed, shared] {
+            objc::arc::release(buffer);
+        }
+    }
+}
+
 fn check_remembered_sets_keep_their_textures(device: Id) {
     let kernel = kernel_from_source(
         device,
@@ -6866,4 +6974,105 @@ fn the_pipeline_cache_saves_after_enough_new_pipelines_without_exiting() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(gpu.reopened_pipeline_cache_bytes(None).is_some());
+}
+
+/// One distinct offset per query, at and past the upload-chunk capacity of
+/// the summation plan and of the query results buffer.
+#[test]
+fn visibility_results_span_upload_chunk_boundaries() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let Some(fixture) = covering_draw(device) else {
+        return;
+    };
+    const UNTOUCHED: u64 = 0xabab_abab_abab_abab;
+    let entries_per_chunk = (gpu::UPLOAD_CHUNK / 12) as usize;
+    assert_eq!(entries_per_chunk, 21845);
+    let results_per_chunk = (gpu::UPLOAD_CHUNK / 8) as usize;
+    assert_eq!(results_per_chunk, 32768);
+    let expected = COVERING_SIZE * COVERING_SIZE;
+    for words in [
+        entries_per_chunk - 1,
+        entries_per_chunk,
+        entries_per_chunk + 1,
+        results_per_chunk,
+        results_per_chunk + 1,
+        2 * entries_per_chunk + 1,
+    ] {
+        let results = results_buffer(device, words, UNTOUCHED);
+        let pass = fixture.pass(results);
+        // SAFETY: objects this test made, sent the selectors they implement.
+        unsafe {
+            let command = send(fixture.queue, "commandBuffer");
+            let render = render_encoder(command, pass);
+            fixture.bind(render);
+            for at in 0..words {
+                set_visibility_mode(render, VISIBILITY_COUNTING, (at * 8) as u64);
+                draw(render, 3);
+            }
+            set_visibility_mode(render, VISIBILITY_DISABLED, 0);
+            send_void(render, "endEncoding");
+            send_void(command, "commit");
+            send_void(command, "waitUntilCompleted");
+        }
+        let wrong = (0..words)
+            .filter(|&at| result_at(results, at) != expected)
+            .count();
+        assert_eq!(wrong, 0, "{words} offsets left unwritten");
+    }
+}
+
+/// Multiple plan chunks with varying query counts per offset, accumulating
+/// into results that already hold a value, and leaving untouched words alone.
+#[test]
+fn visibility_results_chunked_plan_sums_and_accumulates() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let Some(fixture) = covering_draw(device) else {
+        return;
+    };
+    const UNTOUCHED: u64 = 0xabab_abab_abab_abab;
+    let words = 2 * (gpu::UPLOAD_CHUNK / 12) as usize + 5;
+    let results = results_buffer(device, words + 1, UNTOUCHED);
+    let pass = fixture.pass(results);
+    // SAFETY: a pass this test made, sent the selector it implements.
+    unsafe {
+        let sel = objc::sel::get("setVisibilityResultType:");
+        let method = objc::object::class_of(pass)
+            .and_then(|class| class.method(sel))
+            .expect("the selector is registered");
+        let call: unsafe extern "C" fn(Id, Sel, u64) = std::mem::transmute(method.implementation());
+        call(pass, sel, 1); // MTLVisibilityResultTypeAccumulate
+    }
+    let fill = COVERING_SIZE * COVERING_SIZE;
+    let mut expected = vec![UNTOUCHED; words + 1];
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let command = send(fixture.queue, "commandBuffer");
+        let render = render_encoder(command, pass);
+        fixture.bind(render);
+        // Revisit offsets in separate runs so each sums one to three queries.
+        for round in 0..3 {
+            for at in (0..words).filter(|at| at % 3 >= round) {
+                set_visibility_mode(render, VISIBILITY_COUNTING, (at * 8) as u64);
+                // Vary the counts so a copy from the wrong query is observable.
+                let draws = 1 + (at / 3 + round) % 2;
+                for _ in 0..draws {
+                    draw(render, 3);
+                }
+                expected[at] = expected[at].wrapping_add(fill * draws as u64);
+            }
+        }
+        set_visibility_mode(render, VISIBILITY_DISABLED, 0);
+        send_void(render, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+    }
+    for (at, count) in expected.into_iter().enumerate() {
+        assert_eq!(result_at(results, at), count, "visibility word {at}");
+    }
 }

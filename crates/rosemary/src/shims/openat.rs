@@ -2,11 +2,8 @@
 use darwin::ipcname;
 use machish::resolve::SyntheticDylib;
 
-use microlift::arch::x86_64::context::RegisterContext;
-
 use crate::abi::{GuestMemory, Result};
-
-use super::set_int_return;
+use crate::guest::GuestContext;
 
 /// `int open(const char *path, int flags, unsigned mode)`, as the guest's own `open`
 /// with the ellipsis spelled out.
@@ -138,6 +135,13 @@ pub unsafe extern "C" fn sem_open_with_mode(
     let host_name = unsafe { ipcname::host_name(name, ipcname::SEMAPHORE_NAME_MAX) };
     #[cfg(target_os = "macos")]
     let name = ipcname::pointer(&host_name);
+    // SAFETY: the caller's string.
+    #[cfg(not(target_os = "macos"))]
+    let Some(host_name) = (unsafe { darwin::shm::host_name(name) }) else {
+        return DARWIN_SEM_FAILED;
+    };
+    #[cfg(not(target_os = "macos"))]
+    let name = host_name.as_ptr();
     // Decided by the guest's flags; made with the host's.
     let sem = match darwin::fcntl::creates(oflag) {
         // SAFETY: the caller's guarantee, above. The mode is narrowed to the
@@ -340,11 +344,11 @@ pub(crate) fn host_substitute(name: &str) -> Option<u64> {
 }
 
 /// `int fcntl(int fd, int cmd, ...)`
-pub fn fcntl(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) -> Result<()> {
-    let fd = ctx.rdi as i32;
-    let cmd = ctx.rsi as i32;
+pub fn fcntl(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let fd = ctx.arg(0) as i32;
+    let cmd = ctx.arg(1) as i32;
     let arg = if takes_third_argument(cmd) {
-        ctx.rdx
+        ctx.variadic_arg(2, 2, symbol, mem)?
     } else {
         0
     };
@@ -354,7 +358,7 @@ pub fn fcntl(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemor
     // take no third argument are passed a zero rather than whatever the guest
     // last left in `rdx`, which is the same care `ioctl` takes for `IOC_VOID`.
     let rc = unsafe { host_fcntl(fd, cmd, arg as usize) };
-    set_int_return(ctx, rc);
+    ctx.set_int_ret(rc);
     Ok(())
 }
 
@@ -552,6 +556,28 @@ mod tests {
             libc::sem_close(again);
             libc::sem_close(sem);
             libc::sem_unlink(name.as_ptr());
+        }
+    }
+
+    /// Darwin's names are flat, so one may hold a separator past the first.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_semaphore_name_may_hold_a_separator() {
+        let name = format!("/rosemary/sem-test-{}", std::process::id());
+        let name = std::ffi::CString::new(name).unwrap();
+        // SAFETY: a live name, and a semaphore this test owns.
+        unsafe {
+            let made = sem_open_with_mode(name.as_ptr(), O_CREAT | O_EXCL, 0o600, 1);
+            assert_ne!(made, DARWIN_SEM_FAILED);
+            let found = sem_open_with_mode(name.as_ptr(), 0, 0, 0);
+            assert_ne!(found, DARWIN_SEM_FAILED);
+            libc::sem_close(found);
+            libc::sem_close(made);
+            assert_eq!(darwin::namedsem::sem_unlink(name.as_ptr()), 0);
+            assert_eq!(
+                sem_open_with_mode(name.as_ptr(), 0, 0, 0),
+                DARWIN_SEM_FAILED
+            );
         }
     }
 

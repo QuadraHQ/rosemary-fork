@@ -14,7 +14,7 @@
 //! test callbacks, inside calls that already hold it.
 
 use std::cell::Cell;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 static COMMITS: Mutex<()> = Mutex::new(());
 
@@ -46,17 +46,14 @@ pub fn guard() -> Guard {
     }
 }
 
-/// The lock if it is free now (or this thread holds it already), without
-/// waiting. For a caller that has something better to do than wait out a
-/// present: polling events on the main thread, which would otherwise stall
-/// the game's frame for as long as the driver blocks in that present.
+/// The lock if it is free now, or this thread's already, without waiting.
 pub fn try_guard() -> Option<Guard> {
     let outer = DEPTH.with(|depth| depth.get() == 0);
     let held = if outer {
         match COMMITS.try_lock() {
             Ok(held) => Some(held),
-            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => return None,
         }
     } else {
         None
@@ -78,8 +75,7 @@ mod tests {
         let held = guard();
         let other = std::thread::spawn(|| try_guard().is_none()).join().unwrap();
         assert!(other, "another thread got the lock this one holds");
-        // This thread holds it, so it may take it again.
-        assert!(try_guard().is_some());
+        assert!(try_guard().is_some(), "this thread holds it already");
         drop(held);
         let free = std::thread::spawn(|| try_guard().is_some()).join().unwrap();
         assert!(free, "a free lock was refused");

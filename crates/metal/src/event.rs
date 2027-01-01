@@ -361,6 +361,7 @@ fn watch_events(gpu_address: usize) {
                 .find(|watch| watch.gpu as *const Gpu as usize == gpu_address)
                 .map(|watch| {
                     watch.worker = false;
+                    WORKER_LEFT.notify_all();
                     std::mem::take(&mut watch.pending)
                 })
                 .unwrap_or_default();
@@ -437,6 +438,16 @@ unsafe extern "C" fn deliver(context: u64) {
     }
     objc::block::release(block);
     objc::arc::release(event);
+}
+
+#[cfg(test)]
+pub(crate) fn stop_workers_for_test() -> bool {
+    stop_workers_at_exit();
+    WATCHES
+        .lock()
+        .expect("event notifications")
+        .iter()
+        .all(|watch| !watch.worker)
 }
 
 pub(super) fn install() {

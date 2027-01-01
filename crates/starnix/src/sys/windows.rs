@@ -4,6 +4,8 @@ pub mod signal;
 
 pub(crate) use crate::sandbox::none as sandbox;
 
+pub(crate) use crate::files::unsupported as files;
+
 use std::ffi::{CStr, OsString, c_int};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
@@ -428,6 +430,10 @@ pub fn internet_socket(_pid: i32, _fd: i32) -> Option<crate::socket::InternetSoc
     None
 }
 
+pub fn unix_socket(_pid: i32, _fd: i32) -> Option<crate::socket::UnixSocket> {
+    None
+}
+
 pub fn descriptors(pid: i32) -> io::Result<Vec<Descriptor>> {
     if pid != crate::process::me() {
         return Err(io::ErrorKind::Unsupported.into());
@@ -736,6 +742,10 @@ pub fn roots() -> Vec<crate::fs::Root> {
 pub fn folds_case(directory: &CStr) -> bool {
     let path = directory.to_str().ok();
     path.is_some_and(|path| std::fs::metadata(path).is_ok_and(|meta| meta.is_dir()))
+}
+
+pub fn full_path(_: &std::path::Path) -> io::Result<std::path::PathBuf> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 pub fn reserve(_: RawFd, _: libc::off_t, _: libc::off_t) -> io::Result<()> {
