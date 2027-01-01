@@ -92,6 +92,7 @@ pub fn pump(app: Id) {
                 deliver(event);
             }
         }
+        window::settle_refused_size();
         sdl3::pointer::service();
     }
     service_presentation();
@@ -421,6 +422,12 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
         // title bar's close button is on a Mac: `-performClose:`, so the
         // delegate may refuse and `-close` does the rest.
         Event::WindowClosed { window } => {
+            let object = object_for(window);
+            // The host does not know of modal sessions. Qt answers yes to
+            // `-windowShouldClose:` for a window one blocks.
+            if crate::application::blocked_by_modal(object) {
+                return;
+            }
             crate::button::forget_delivered();
             crate::screen::release_relative_pointer(window);
             LOGICAL_MOUSE_CAPTURE.with_borrow_mut(|captures| {
@@ -429,7 +436,6 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             if crate::decor::window_closed(window) {
                 return;
             }
-            let object = object_for(window);
             if !object.is_null() {
                 // SAFETY: `-performClose:` is `void (id, SEL, id)` on a window
                 // this crate made.
